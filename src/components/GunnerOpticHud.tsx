@@ -90,7 +90,7 @@ export function GunnerOpticHud({
         </span>
         {telemetry.fullStopLock && (
           <span className="px-1.5 py-[1px] rounded-full bg-[#ff942e]/25 border border-[#ff942e] text-[#ffd18c] font-bold">
-            5× LOCK
+            2× LOCK
           </span>
         )}
         {telemetry.gunnerTrackLock && (
@@ -442,7 +442,7 @@ export function GunnerOpticHud({
           <span>Drag: Aim</span>
           <span>[Z]: Zoom</span>
           <span>[T]: Lock</span>
-          <span>[H]: 5× Stop</span>
+          <span>[H]: 2× Stop</span>
           <span>[F]: Fire</span>
           <span>[V]: Exit</span>
         </div>

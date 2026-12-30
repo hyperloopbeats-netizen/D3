@@ -2798,13 +2798,13 @@ export function Hud({
           );
         })()}
 
-        {/* DESKTOP BOTTOM-RIGHT: Complementary Weapon Select Card + Action Strip (with proper LOCK 5x button) */}
+        {/* DESKTOP BOTTOM-RIGHT: Complementary Weapon Select Card + Action Strip (with proper LOCK 2x button) */}
         <div className="fixed bottom-4 right-4 hidden md:flex flex-col items-end gap-2 pointer-events-auto">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               tabIndex={-1}
-              aria-label="Full Stop Lock: freeze vehicle, raise shields, 5x weapon power [H]"
+              aria-label="Full Stop Lock: freeze vehicle, raise shields, 2x weapon power [H]"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onToggleFullStopLock?.();
@@ -2816,7 +2816,7 @@ export function Hud({
               }`}
             >
               <Shield className={`w-3.5 h-3.5 ${telemetry.fullStopLock ? 'text-cyan-200 drop-shadow-[0_0_6px_#22d3ee]' : 'text-amber-200'}`} />
-              {telemetry.fullStopLock ? 'LOCKED [H]' : 'LOCK 5× [H]'}
+              {telemetry.fullStopLock ? 'LOCKED [H]' : 'LOCK 2× [H]'}
             </button>
             <button
               type="button"
@@ -3054,10 +3054,10 @@ export function Hud({
             <span>Jump</span>
           </button>
 
-          {/* Row 2: LOCK 5× | PWR | SUP */}
+          {/* Row 2: LOCK 2× | PWR | SUP */}
           <button
             type="button"
-            aria-label="Full Stop Lock: freeze vehicle, raise shields, 5x weapon power [H]"
+            aria-label="Full Stop Lock: freeze vehicle, raise shields, 2x weapon power [H]"
             onClick={(e) => {
               e.currentTarget.blur();
               onToggleFullStopLock?.();
@@ -3069,7 +3069,7 @@ export function Hud({
             }`}
           >
             <Shield className={`w-2.5 h-2.5 shrink-0 ${telemetry.fullStopLock ? 'text-cyan-200' : 'text-amber-200'}`} />
-            <span>{telemetry.fullStopLock ? 'LOCKED' : 'LOCK 5×'}</span>
+            <span>{telemetry.fullStopLock ? 'LOCKED' : 'LOCK 2×'}</span>
           </button>
           <button
             type="button"

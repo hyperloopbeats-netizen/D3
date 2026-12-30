@@ -59,6 +59,7 @@ export const STEADY_LOCK_BONUS = 1.5; // Steady buggy locks 50% faster & stronge
 export const ROCKET_DIRECT_DAMAGE = 180; // 2 front/rear hits or 4 side hits destroy a 400 HP buggy
 export const SUPER_ROCKET_DIRECT_DAMAGE = 300; // front/rear hit destroys a 400 HP buggy; sides and roof survive one
 const TRACER_SUBSTEP_M = 2; // shorter than a buggy, so fast bolts can't skip through one
+const FULL_STOP_POWER_MULT = 2;
 const RETARGET_SEC = 0.25;
 const STATION_SIEGE_FIRE_RANGE = 130;
 const STATION_REPAIR_DELAY_SEC = 5;
@@ -3676,7 +3677,7 @@ export class CombatSystem {
     const shieldMitigation = Math.max(0.32, 1 - unit.shieldLevel * 0.045 - unit.superTitanLevel * 0.035);
     const circleDefenseMult = this.circleLockActive && unit.profile.team === 'alpha' ? 0.35 : 1.0;
     const fullStopShieldMult = unit.profile.id === 0 && this.playerFullStopLock ? 0.18 : 1.0;
-    const fullStopPowerMult = attackerId === 0 && this.playerFullStopLock ? 5.0 : 1.0;
+    const fullStopPowerMult = attackerId === 0 && this.playerFullStopLock ? FULL_STOP_POWER_MULT : 1.0;
     const magMult =
       isEnemyHit && attackerId >= 0 && attackerUnit
         ? this.getUnitMagnifier(attackerId).multiplier
