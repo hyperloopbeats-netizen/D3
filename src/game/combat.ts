@@ -61,6 +61,8 @@ export const SUPER_ROCKET_DIRECT_DAMAGE = 300; // front/rear hit destroys a 400 
 const TRACER_SUBSTEP_M = 2; // shorter than a buggy, so fast bolts can't skip through one
 const FULL_STOP_POWER_MULT = 2;
 const RETARGET_SEC = 0.25;
+export const FLAG_GRAB_SHIELD_SEC = 8;
+export const FLAG_GRAB_SHIELD_MULT = 0.4;
 const STATION_SIEGE_FIRE_RANGE = 130;
 const STATION_REPAIR_DELAY_SEC = 5;
 export const CHARGE_BASE_SECONDS = 0.8;
@@ -788,6 +790,7 @@ export class CombatSystem {
   public flagStates: Record<TeamId, CtfFlagState> = { alpha: 'home', bravo: 'home' };
   public flagCarriers: Record<TeamId, number | null> = { alpha: null, bravo: null };
   private flagPickupCooldowns: Record<TeamId, number> = { alpha: 0, bravo: 0 };
+  private flagShieldUntil: Record<TeamId, number> = { alpha: 0, bravo: 0 };
   private frustum = new THREE.Frustum();
   private projScreenMatrix = new THREE.Matrix4();
   private cullSphere = new THREE.Sphere();
@@ -3621,12 +3624,11 @@ export class CombatSystem {
     if (!unit.alive || amount <= 0) return;
     if (unit.profile.id === 0 && this.playerProtected) return;
 
-    // 4v4 CTF RULE: If a player/bot carrying the flag gets hit by ANY enemy attack,
-    // they INSTANTLY EXPLODE and the flag returns straight back to the center pedestal!
     const attackerUnit = this.units[attackerId];
     const isEnemyHit = attackerUnit && attackerUnit.profile.team !== unit.profile.team;
-    const isFlagCarrierHit =
-      isEnemyHit && this.isUnitCarryingFlag(unit.profile.id) !== null;
+    // Flags are taken right beside the enemy spawn, so a fresh carrier gets a short head start
+    const carriedFlag = this.isUnitCarryingFlag(unit.profile.id);
+    const hasGrabShield = carriedFlag !== null && this.flagWaveTime < this.flagShieldUntil[carriedFlag];
 
     // Determine hit direction in local buggy frame BEFORE applying damage so front/back take more & sides take less!
     const relXPre = hitX - unit.vehicle.posX;
@@ -3657,7 +3659,7 @@ export class CombatSystem {
       }
     }
 
-    // Flag carriers take 1.35x bonus damage; front/back take more damage, sides take less.
+    // Fresh flag carriers are briefly shielded; front/back take more damage, sides take less.
     // Level 6 full white gunner protection dome makes stationary vehicles 5x harder to damage (0.2x)!
     // Shield Array station further reduces incoming damage by up to 45% (0.55x at Lv 10)!
     // Optics Bay boosts critical/weak-zone hits (front, rear, roof); EMP Coil slows & disrupts enemy lock!
@@ -3689,7 +3691,7 @@ export class CombatSystem {
       armorZone.mult *
       critMult *
       opticsCritBoost *
-      (isFlagCarrierHit ? 1.35 : 1.0) *
+      (hasGrabShield ? FLAG_GRAB_SHIELD_MULT : 1.0) *
       (stationaryDomeArmor ? 0.2 : 1.0) *
       shieldMitigation *
       circleDefenseMult *
@@ -5085,6 +5087,7 @@ export class CombatSystem {
             if (d <= 6.2) {
               this.flagStates[side] = 'carried';
               this.flagCarriers[side] = unit.profile.id;
+              this.flagShieldUntil[side] = this.flagWaveTime + FLAG_GRAB_SHIELD_SEC;
               const friendly = attackerTeam === 'alpha';
               this.statusBanner =
                 unit.profile.id === 0
