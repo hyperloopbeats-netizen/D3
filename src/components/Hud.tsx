@@ -2711,6 +2711,10 @@ export function Hud({
                 <span>DMG {telemetry.targetStationSiege.damageDealt ?? 0}/{telemetry.targetStationSiege.damageTaken ?? 0}</span>
                 <span className="text-[#38f0ff]">K{telemetry.targetStationSiege.kills ?? 0}</span>
               </div>
+              <div className={`text-[7.5px] font-bold ${telemetry.targetStationSiege.overheated ? 'text-[#7ef9a9]' : 'text-white/75'}`}>
+                {telemetry.targetStationSiege.weaponLabel}
+                {telemetry.targetStationSiege.overheated ? ' · OVERHEATED, PUSH NOW' : ''}
+              </div>
             </div>
             {telemetry.targetStationSiege.shieldedSolo && (
               <button
@@ -2778,6 +2782,12 @@ export function Hud({
                 <span className="text-[#ff9c7a]">IN {rpt.damageTaken}</span>
                 <span>HITS {rpt.hitsLanded}/{rpt.shotsFired}</span>
                 <span className="text-[#38f0ff]">K {rpt.kills}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[7px] text-white/75">
+                <span className="font-bold">{rpt.weaponLabel}</span>
+                <span className={rpt.overheated ? 'text-[#ff6b7a] font-bold' : ''}>
+                  {rpt.overheated ? 'OVERHEATED' : `HEAT ${rpt.heatPct ?? 0}%`}
+                </span>
               </div>
               {rpt.lastTargetName && (
                 <div className="text-[7px] text-white/70 truncate">

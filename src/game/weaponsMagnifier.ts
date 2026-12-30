@@ -271,7 +271,7 @@ export interface WeaponsMagnifierSnapshot {
   multiplier: number; // 1.0 .. 18.5 exponential multiplier
   siegeMultiplier: number; // Extra multiplier against station superstructures
   blastMultiplier: number;
-  cooldownFactor: number; // 0.45 .. 1.0
+  cooldownFactor: number; // 0.65 .. 1.0
   tier: MagnifierTier;
   linkedCount: number; // 1 = solo, 2+ = exponential teammate link!
   colorLevels: Record<DoomColorId, number>; // 0..10 per color family
@@ -309,12 +309,13 @@ export function computeDoomColorLevels(stationLevels: StationLevels): Record<Doo
   return out;
 }
 
-export const TEAMWORK_POWER_BOOST = 3.0; // +200% teamwork weapon power boost
+export const TEAMWORK_POWER_BOOST = 1.5; // blended skills are 50% stronger when squad-linked
+export const MAX_WEAPONS_MULTIPLIER = 6;
 
-/** Exponential station superstructure HP scaling with turret/skill level (1..10). */
+/** Station superstructure HP scaling with turret/skill level (1..10). */
 export function computeStationMaxHp(turretLevel: number): number {
   const lv = Math.max(0, Math.min(10, turretLevel));
-  return Math.round(700 * Math.pow(1.28, lv));
+  return Math.round(1400 * Math.pow(1.22, lv));
 }
 
 /** Armor damage multiplier that makes higher-skill power station turrets progressively harder to kill. */
@@ -323,22 +324,10 @@ export function computeStationArmorMult(turretLevel: number): number {
   return Math.max(0.28, 1 / (1 + lv * 0.14));
 }
 
-/** Smart turret projectile damage scaling exponentially with power station skill level. */
-export function computeStationTurretDamage(turretLevel: number): number {
-  const lv = Math.max(1, Math.min(10, turretLevel));
-  return Math.round((24 + lv * 10) * Math.pow(1.13, lv));
-}
-
-/** Smart turret proximity detection envelope scaling with power station skill level. */
-export function computeStationRange(turretLevel: number): number {
-  const lv = Math.max(0, Math.min(10, turretLevel));
-  return 130 + lv * 18;
-}
-
 /**
- * Computes the exponential Weapons Magnifier combining the skills of 2+ linked users
- * plus all color-coded Super Skill blends from the Color Wheel of Doom.
- * Teamwork weapon power is boosted by +200% (3.0x) with true exponential growth.
+ * Computes the Weapons Magnifier: personal skills, plus a bonus for 2+ linked users and
+ * their color-coded Super Skill blends. Every extra ally and skill helps, with diminishing
+ * returns towards MAX_WEAPONS_MULTIPLIER, so unupgraded allies only add a small bonus.
  */
 export function computeWeaponsMagnifier(
   playerStations: StationLevels,
@@ -405,44 +394,41 @@ export function computeWeaponsMagnifier(
   const highColors = DOOM_COLOR_FAMILIES.filter((f) => combined[f.id] >= 3).length;
   const prismaticDoomActive = highColors >= 4 && linkedCount >= 2;
 
-  // Exponential growth formula when 2+ users link skills (+200% / 3x base teamwork power!)
   const crossColorPairs = blendedSkills.length;
   const resonanceBonusPct = Math.round(
     (sharedColorsCount * 9 + crossColorPairs * 14 + (prismaticDoomActive ? 65 : 0)) * teamBoost,
   );
 
-  let rawMultiplier = 1.0;
-  let formulaLabel = 'SOLO';
+  let rawMultiplier = 1.0 + totalColorLevels * 0.03;
+  let formulaLabel = `1 + ${totalColorLevels}×0.03`;
 
   if (linkedCount <= 1) {
-    rawMultiplier = 1.0 + totalColorLevels * 0.045 + blendDmgPct * 0.004;
-    formulaLabel = `1 + ${totalColorLevels}×0.045`;
+    rawMultiplier += blendDmgPct * 0.0015;
   } else {
-    // True +200% (3x) exponential combined growth: DUAL -> TRIAD -> NEXUS -> OMEGA -> DOOM (60x max!)
-    const baseExp = 1.65 + (linkedCount - 1) * 1.45;
-    const skillExp = (combinedTotalLevels + linkedColorSum * 0.24 + sharedColorsCount * 1.15) * 0.115;
-    const totalExp = Math.min(26.0, baseExp + skillExp + crossColorPairs * 0.26);
-    rawMultiplier =
-      TEAMWORK_POWER_BOOST *
-      Math.pow(1.165, totalExp) *
-      (1 + blendDmgPct * 0.0012) *
-      (prismaticDoomActive ? 1.65 : 1.0);
-    formulaLabel = `3×1.165^${totalExp.toFixed(1)} (${linkedCount}U·${crossColorPairs}B)`;
+    const linkBonus = 1 + 0.3 * (1 - Math.pow(0.6, linkedCount - 1));
+    const synergy =
+      1 + 0.9 * (1 - Math.exp(-linkedColorSum / 25)) + Math.min(0.5, blendDmgPct * 0.0008);
+    rawMultiplier *= linkBonus * synergy * (prismaticDoomActive ? 1.1 : 1.0);
+    formulaLabel = `LINK ×${linkBonus.toFixed(2)} · SKILL ×${synergy.toFixed(2)} (${linkedCount}U·${crossColorPairs}B)`;
   }
 
-  const multiplier = Number(Math.max(1.0, Math.min(60.0, rawMultiplier)).toFixed(2));
-  const siegeMultiplier = Number(
-    Math.max(1.0, Math.min(75.0, multiplier * (1 + blendSiegePct * 0.0055))).toFixed(2),
+  // Soft cap: always rises with investment, never reaches the ceiling abruptly
+  const headroom = MAX_WEAPONS_MULTIPLIER - 1;
+  const multiplier = Number(
+    (1 + headroom * (1 - Math.exp(-(rawMultiplier - 1) / headroom))).toFixed(2),
   );
-  const blastMultiplier = Number(Math.max(1.0, Math.min(4.2, 1 + blendBlastPct * 0.0045)).toFixed(2));
-  const cooldownFactor = Number(Math.max(0.3, 1 - Math.min(70, blendCdPct * 0.35) / 100).toFixed(2));
+  const siegeMultiplier = Number(
+    Math.max(1.0, Math.min(8.0, multiplier * (1 + blendSiegePct * 0.001))).toFixed(2),
+  );
+  const blastMultiplier = Number(Math.max(1.0, Math.min(1.6, 1 + blendBlastPct * 0.002)).toFixed(2));
+  const cooldownFactor = Number(Math.max(0.65, 1 - blendCdPct * 0.0025).toFixed(2));
 
   let tier: MagnifierTier = 'SOLO';
   if (linkedCount >= 2) {
-    if (prismaticDoomActive || multiplier >= 28) tier = 'DOOM';
-    else if (multiplier >= 16.0) tier = 'OMEGA';
-    else if (multiplier >= 9.0) tier = 'NEXUS';
-    else if (linkedCount >= 3 || multiplier >= 5.0) tier = 'TRIAD';
+    if (prismaticDoomActive || multiplier >= 4.5) tier = 'DOOM';
+    else if (multiplier >= 3.5) tier = 'OMEGA';
+    else if (multiplier >= 2.6) tier = 'NEXUS';
+    else if (linkedCount >= 3 || multiplier >= 2.0) tier = 'TRIAD';
     else tier = 'DUAL';
   }
 
@@ -467,7 +453,7 @@ export function computeWeaponsMagnifier(
 /**
  * Computes how much damage passes through an enemy power station's armored superstructure.
  * Solo attackers hit a heavy Aegis barrier (12% damage) and must summon teammates to breach it!
- * Coordinated squads gain +200% (3x) exponential siege breach scaling.
+ * Each extra teammate then adds 25% breach power.
  */
 export function computeSuperstructureSiegeDamage(
   rawDamage: number,
@@ -480,9 +466,9 @@ export function computeSuperstructureSiegeDamage(
       shieldedSolo: true,
     };
   }
-  const teamFactor = TEAMWORK_POWER_BOOST * Math.pow(1.65, allySiegeCount - 1);
+  const teamFactor = 1 + 0.25 * Math.min(5, allySiegeCount - 1);
   return {
-    finalDamage: rawDamage * teamFactor * Math.min(18.0, siegeMultiplier * 0.85 + 0.55),
+    finalDamage: rawDamage * teamFactor * Math.min(4, siegeMultiplier * 0.5 + 0.5),
     shieldedSolo: false,
   };
 }

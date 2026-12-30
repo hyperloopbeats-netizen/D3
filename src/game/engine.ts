@@ -1457,7 +1457,7 @@ export class AimDuneEngine {
       this.contextLostTimer = null;
     }
     this.lastTime = performance.now();
-    this.gfx.setTier(Math.min(this.gfx.tier, 1));
+    this.gfx.dropToTier(1);
     this.applyGraphicsLayers();
     this.renderer.shadowMap.needsUpdate = true;
     this.envTimer = 0;

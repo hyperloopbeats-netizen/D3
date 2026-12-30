@@ -13,6 +13,14 @@ import {
   type VehicleState,
 } from './physics';
 import { getBattleSpawnPoints, sampleTerrain, type TerrainData } from './terrain';
+import {
+  createTacticsState,
+  getSiegePosition,
+  isSquadReady,
+  planStationOrders,
+  steerAroundStations,
+  type TacticsState,
+} from './tactics';
 import type {
   AiRivalSnapshot,
   CombatAiMode,
@@ -315,6 +323,9 @@ export function assignTeamRoles(
   }
 }
 
+// Plans belong to a match, so a new roster array starts with a fresh plan
+const tacticsByRoster = new WeakMap<AiRivalState[], TacticsState>();
+
 export function stepAiRivals(
   rivals: AiRivalState[],
   terrain: TerrainData,
@@ -358,10 +369,21 @@ export function stepAiRivals(
     alphaSlotMap.set(alphaEscorts[k].id, { idx: k, count: alphaEscorts.length });
   }
 
+  let tactics = tacticsByRoster.get(rivals);
+  if (!tactics) {
+    tactics = createTacticsState();
+    tacticsByRoster.set(rivals, tactics);
+  }
+  const stationOrders = planStationOrders(tactics, rivals, combatUnits, stations, ctf, escortSet, dt);
+
   for (let i = 0; i < rivals.length; i++) {
     const r = rivals[i];
     const v = r.vehicle;
     const unit = combatUnits ? combatUnits[r.id] : undefined;
+
+    const order = stationOrders.get(r.id);
+    const orderStation = order ? stations?.find((st) => st.id === order.stationId) : undefined;
+    if (unit) unit.siegeStationId = order?.kind === 'siege' ? order.stationId : null;
 
     // Skip physics for wrecked buggies awaiting respawn
     if (unit && !unit.alive) continue;
@@ -468,13 +490,12 @@ export function stepAiRivals(
     // Helper for wide curved outer flank route to avoid central gunfire / damage
     const flankLaneX = r.routeSide * Math.min(265, terrain.playableRadius * 0.56);
     const pickLongRoutePoint = (destX: number, destZ: number): [number, number] => {
-      const distDest = Math.hypot(destX - v.posX, destZ - v.posZ);
-      const alreadyOut = Math.abs(v.posX - flankLaneX) < 62;
-      if (distDest > 115 && !alreadyOut) {
-        const midZ = (v.posZ + destZ) * 0.5;
-        return [flankLaneX, midZ];
-      }
-      return [destX, destZ];
+      // Join the outer lane, follow it until level with the goal, then turn in. Deciding by
+      // distance along the lane keeps bots from being pulled back to it after they turn in.
+      const alongLane = destZ - v.posZ;
+      if (Math.abs(alongLane) < 130) return [destX, destZ];
+      const inLane = Math.abs(v.posX - flankLaneX) < 62;
+      return [flankLaneX, inLane ? destZ : v.posZ + alongLane * 0.4];
     };
 
     let forcedStopHold = false;
@@ -615,6 +636,27 @@ export function stepAiRivals(
         aimZ = attackFlag.padZ;
         desiredSpeed = r.targetSpeed * 1.15;
       }
+    } else if (order?.kind === 'siege' && orderStation) {
+      r.aiMode = 'siege';
+      const ready = isSquadReady(orderStation, stationOrders, rivals);
+      const pos = getSiegePosition(orderStation, order, v.posX, v.posZ, ready);
+      aimX = pos.x;
+      aimZ = pos.z;
+      const distPos = Math.hypot(pos.x - v.posX, pos.z - v.posZ);
+      desiredSpeed = pos.rallying ? Math.min(r.targetSpeed * 1.2, 2 + distPos) : r.targetSpeed * 0.8;
+      wantsPower = !pos.rallying;
+    } else if (order?.kind === 'defend' && orderStation) {
+      // Fight beside the friendly guns, facing whoever is attacking them
+      r.aiMode = 'defend';
+      const threat =
+        targetUnit &&
+        Math.hypot(targetUnit.vehicle.posX - orderStation.x, targetUnit.vehicle.posZ - orderStation.z) < 130
+          ? targetUnit
+          : null;
+      aimX = threat ? (orderStation.x + threat.vehicle.posX) / 2 : orderStation.x;
+      aimZ = threat ? (orderStation.z + threat.vehicle.posZ) / 2 : orderStation.z;
+      desiredSpeed = r.targetSpeed * 1.15;
+      wantsPower = Boolean(threat);
     } else {
       // Roamers interchange: heal/repair at base or heal station when hurt, grab power-ups/upgrades, charge, attack, or take long routes!
       const partsDamaged = unit
@@ -709,8 +751,10 @@ export function stepAiRivals(
           wantsPower = dist < 100;
         } else {
           r.aiMode = 'flank';
-          aimX = tx + perpX * 24 + targetUnit.vehicle.velX * 0.45;
-          aimZ = tz + perpZ * 24 + targetUnit.vehicle.velZ * 0.45;
+          // Swing in behind the target, where its armor is weakest
+          const targetYaw = targetUnit.vehicle.yaw;
+          aimX = tx - Math.sin(targetYaw) * 20 + perpX * 12 + targetUnit.vehicle.velX * 0.45;
+          aimZ = tz - Math.cos(targetYaw) * 20 + perpZ * 12 + targetUnit.vehicle.velZ * 0.45;
           desiredSpeed = r.targetSpeed * 1.12;
           wantsPower = dist < 90;
         }
@@ -723,6 +767,12 @@ export function stepAiRivals(
 
     if (unit && wantsPower && unit.powerCooldown <= 0) {
       unit.wantFirePower = true;
+    }
+
+    if (stations && !isCalledEscort) {
+      const route = steerAroundStations(r.team, v.posX, v.posZ, aimX, aimZ, stations, order?.stationId ?? null);
+      aimX = route.x;
+      aimZ = route.z;
     }
 
     // Keep fight inside the huge open canyon arena perimeter
