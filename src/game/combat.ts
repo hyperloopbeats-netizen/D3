@@ -33,10 +33,18 @@ import {
 } from './types';
 import type { ArenaStationVisual, CtfWorldVisuals } from './worldBuilder';
 import {
+  STATION_OVERHEAT_SEC,
+  STATION_REPAIR_RADIUS,
+  getStationHeatPerVolley,
+  getStationPowerScale,
+  getStationTargetCount,
+  getStationWeapon,
+  getStationWeaponClass,
+  getStationWeaponRange,
+} from './stationWeapons';
+import {
   computeStationArmorMult,
   computeStationMaxHp,
-  computeStationRange,
-  computeStationTurretDamage,
   computeSuperstructureSiegeDamage,
   computeWeaponsMagnifier,
   type WeaponsMagnifierSnapshot,
@@ -48,8 +56,13 @@ export const KILL_POINTS = 1;
 export const FLAG_CAPTURE_POINTS = 10;
 export const LOCK_ON_DURATION = 2.0; // Steady buggy locks target in 2.0 seconds
 export const STEADY_LOCK_BONUS = 1.5; // Steady buggy locks 50% faster & stronger than moving
-export const ROCKET_DIRECT_DAMAGE = 312; // +100% weapon power boost across all weapons
-export const SUPER_ROCKET_DIRECT_DAMAGE = 410; // +100% weapon power boost across all weapons
+export const ROCKET_DIRECT_DAMAGE = 180; // 2 front/rear hits or 4 side hits destroy a 400 HP buggy
+export const SUPER_ROCKET_DIRECT_DAMAGE = 300; // front/rear hit destroys a 400 HP buggy; sides and roof survive one
+const TRACER_SUBSTEP_M = 2; // shorter than a buggy, so fast bolts can't skip through one
+const FULL_STOP_POWER_MULT = 2;
+const RETARGET_SEC = 0.25;
+const STATION_SIEGE_FIRE_RANGE = 130;
+const STATION_REPAIR_DELAY_SEC = 5;
 export const CHARGE_BASE_SECONDS = 0.8;
 export const MAX_STATION_LEVEL = 10;
 
@@ -224,7 +237,7 @@ export function classifyKillAsset(weaponLabel: string): KillAssetKind {
   const w = weaponLabel.toUpperCase();
   if (w.includes('HEADSHOT')) return 'headshot';
   if (w.includes('INTERCEPT')) return 'intercept';
-  if (w.includes('MG') || w.includes('CANNON') || w.includes('RIFLE') || w.includes('RAIL')) return 'mg';
+  if (w.includes('MG') || w.includes('CANNON') || w.includes('RIFLE') || w.includes('RAIL') || w.includes('FLAK')) return 'mg';
   if (w.includes('NAPALM')) return 'napalm';
   if (w.includes('EMP')) return 'emp';
   if (w.includes('ACID')) return 'acid';
@@ -408,6 +421,8 @@ export interface CombatUnit {
   wreckRotVelY: number;
   wreckRotVelZ: number;
   wreckSmokeTimer: number;
+  /** Enemy station this AI has been ordered to attack. */
+  siegeStationId?: number | null;
 }
 
 export interface ArenaStationRuntime {
@@ -440,6 +455,11 @@ export interface ArenaStationRuntime {
   lastRangeBand: 'CLOSE' | 'MID' | 'LONG' | 'IDLE';
   threatLevel: TurretThreatColor;
   decodedDisableTimer: number;
+  weaponHeat: number; // 0..1, overheats at 1
+  overheatTimer: number;
+  trackTargetId: number | null;
+  trackSec: number;
+  repairDelay: number; // self-repair pauses for a while after taking damage
 }
 
 interface TracerBolt {
@@ -773,6 +793,8 @@ export class CombatSystem {
   private cullSphere = new THREE.Sphere();
   private hasFrustum = false;
   private circleLockActive = false;
+  private targetCache = new Map<number, { targetId: number | null; until: number }>();
+  private magnifierCache = new Map<number, { snapshot: WeaponsMagnifierSnapshot; until: number }>();
 
   public setCircleLockActive(active: boolean): void {
     this.circleLockActive = active;
@@ -1264,10 +1286,12 @@ export class CombatSystem {
     this.cratersCount = 0;
     this.teamScores = { alpha: 0, bravo: 0 };
     this.winnerTeam = null;
+    this.linkedEscortIds.clear();
+    this.clearProjectiles();
+    this.resetNukeState();
+    this.resetDecodeProgress();
 
     // Reset all active pools
-    for (const t of this.tracers) { t.active = false; t.mesh.visible = false; t.shadowMesh.visible = false; }
-    for (const r of this.rockets) { r.active = false; r.mesh.visible = false; r.shadowMesh.visible = false; }
     for (const e of this.explosions) { e.active = false; e.group.visible = false; }
     for (const d of this.debris) { d.active = false; d.mesh.visible = false; }
 
@@ -1500,6 +1524,11 @@ export class CombatSystem {
       lastRangeBand: 'IDLE',
       threatLevel: 'green',
       decodedDisableTimer: 0,
+      weaponHeat: 0,
+      overheatTimer: 0,
+      trackTargetId: null,
+      trackSec: 0,
+      repairDelay: 0,
     }));
   }
 
@@ -1600,9 +1629,69 @@ export class CombatSystem {
     };
   }
 
+  /** Removes every shot in flight. `isNuke` must be cleared or a pooled rocket would detonate as a nuke later. */
+  private clearProjectiles(): void {
+    for (const t of this.tracers) {
+      t.active = false;
+      t.mesh.visible = false;
+      t.shadowMesh.visible = false;
+    }
+    for (const r of this.rockets) {
+      r.active = false;
+      r.isNuke = false;
+      r.mesh.visible = false;
+      r.mesh.scale.setScalar(1);
+      r.shadowMesh.visible = false;
+    }
+    this.targetCache.clear();
+    this.magnifierCache.clear();
+  }
+
+  private resetNukeState(): void {
+    this.nukePhase = 'ready';
+    this.nukeTargetStationId = null;
+    this.nukeLockSec = 0;
+    this.nukeTickAccum = 0;
+    this.nukeFlashTimer = 0;
+    this.nukeLockLine.visible = false;
+    this.nukeTargetRing.visible = false;
+    this.nukeTargetRingInner.visible = false;
+    this.nukeCloudActive = false;
+    this.nukeCloudGroup.visible = false;
+  }
+
+  /** Adds team points and ends the match at the target score, whatever the points were for. */
+  private awardPoints(team: TeamId, points: number): void {
+    if (this.winnerTeam) return;
+    this.teamScores[team] = Math.min(TEAM_TARGET_SCORE, this.teamScores[team] + points);
+    if (this.teamScores[team] >= TEAM_TARGET_SCORE) {
+      this.winnerTeam = team;
+      this.statusBanner = team === 'alpha' ? 'TEAM AIM WINS (100 PTS)!' : 'TEAM FAME WINS (100 PTS)!';
+      this.statusBannerTimer = 9.0;
+    }
+  }
+
+  /** Shows a banner unless it would hide the match result. */
+  private announce(text: string, seconds: number): void {
+    if (this.winnerTeam) return;
+    this.statusBanner = text;
+    this.statusBannerTimer = seconds;
+  }
+
+  /** Team behind a projectile; defense stations use owner ids of -100 and below. */
+  private getOwnerTeam(ownerId: number): TeamId | null {
+    if (ownerId >= 0) return this.units[ownerId]?.profile.team ?? null;
+    const owner = this.stations[-100 - ownerId]?.owner;
+    return owner && owner !== 'neutral' ? owner : null;
+  }
+
   public resetMatch(respawnAll: (unit: CombatUnit) => void): void {
     this.teamScores = { alpha: 0, bravo: 0 };
     this.winnerTeam = null;
+    this.linkedEscortIds.clear();
+    this.clearProjectiles();
+    this.resetDecodeProgress();
+    this.registerStations(this.stations.flatMap((st) => (st.visual ? [st.visual] : [])));
     this.flagStates = { alpha: 'home', bravo: 'home' };
     this.flagCarriers = { alpha: null, bravo: null };
     this.flagPickupCooldowns = { alpha: 0, bravo: 0 };
@@ -1637,20 +1726,12 @@ export class CombatSystem {
       u.empSlowTimer = 0;
       u.baseHealing = false;
       u.baseHealParticleTimer = 0;
+      u.siegeStationId = null;
       u.powerCooldown = u.profile.id === 0 ? 0 : 2.5;
       u.superRocketCooldown = u.profile.id === 0 ? 0 : 4.0;
       u.nukeUsed = false;
       if (u.profile.id === 0) {
-        this.nukePhase = 'ready';
-        this.nukeTargetStationId = null;
-        this.nukeLockSec = 0;
-        this.nukeTickAccum = 0;
-        this.nukeFlashTimer = 0;
-        this.nukeLockLine.visible = false;
-        this.nukeTargetRing.visible = false;
-        this.nukeTargetRingInner.visible = false;
-        this.nukeCloudActive = false;
-        this.nukeCloudGroup.visible = false;
+        this.resetNukeState();
       }
       u.weaponTier = 1;
       u.upgradeLevel = 0;
@@ -2245,19 +2326,17 @@ export class CombatSystem {
       }
     }
     if (enemyResetBonus > 0 && player) {
-      this.teamScores[player.profile.team] = Math.min(
-        TEAM_TARGET_SCORE,
-        this.teamScores[player.profile.team] + enemyResetBonus,
-      );
+      this.awardPoints(player.profile.team, enemyResetBonus);
     }
 
     this.nukePhase = player?.nukeUsed ? 'spent' : 'ready';
     this.nukeTargetStationId = null;
-    this.statusBanner =
+    this.announce(
       resetNames.length > 0
         ? `NUCLEAR STRIKE: ${resetNames[0]} RESET TO NEUTRAL (${enemyResetBonus > 0 ? `+${enemyResetBonus} PTS · ` : ''}30s LOCK)`
-        : 'NUCLEAR DETONATION CONFIRMED!';
-    this.statusBannerTimer = 5.0;
+        : 'NUCLEAR DETONATION CONFIRMED!',
+      5.0,
+    );
 
     callbacks.onNukeDetonation?.(x, z);
     callbacks.onExplosion(x, impactY, z, 1.0, 'nova');
@@ -2555,7 +2634,14 @@ export class CombatSystem {
   }
 
   private pickBestTarget(unit: CombatUnit): CombatUnit | null {
-    // Threat-weighted tactical target scoring: favors proximity, turret alignment, flag carriers, low HP finish, and sticky current lock
+    // Threat-weighted scoring: proximity, line of sight, team focus fire, flag carriers, weak foes, sticky lock.
+    // Re-evaluated a few times a second, which also stops turrets flickering between targets.
+    const cached = this.targetCache.get(unit.profile.id);
+    if (cached && cached.until > this.flagWaveTime) {
+      if (cached.targetId === null) return null;
+      const current = this.units[cached.targetId];
+      if (current?.alive) return current;
+    }
     const maxRange = 185 * (1 + unit.gunnerBoostPct / 100);
     const turretWorldYaw = wrapAngle(unit.vehicle.yaw + unit.turretYaw);
     let best: CombatUnit | null = null;
@@ -2575,11 +2661,55 @@ export class CombatSystem {
       const carrierBonus = this.isUnitCarryingFlag(other.profile.id) !== null ? 44 : 0;
       const finishBonus = (1 - other.hp / Math.max(1, other.maxHp)) * 22;
       const stickyBonus = unit.lockTargetId === other.profile.id ? 26 : 0;
-      const score = distScore + alignScore + carrierBonus + finishBonus + stickyBonus;
+      let focusCount = 0;
+      for (const ally of this.units) {
+        if (ally !== unit && ally.alive && ally.profile.team === unit.profile.team && ally.targetId === other.profile.id) {
+          focusCount++;
+        }
+      }
+      const focusBonus = Math.min(2, focusCount) * 9;
+      let score = distScore + alignScore + carrierBonus + finishBonus + stickyBonus + focusBonus;
+      if (score + 40 <= bestScore) continue;
+      const visible =
+        !this.lastTerrainRef ||
+        this.hasLineOfSight(
+          this.lastTerrainRef,
+          unit.vehicle.posX, unit.vehicle.posY + 1.85, unit.vehicle.posZ,
+          other.vehicle.posX, other.vehicle.posY + 0.85, other.vehicle.posZ,
+        );
+      if (visible) score += 40;
       if (score > bestScore) {
         bestScore = score;
         best = other;
       }
+    }
+    this.targetCache.set(unit.profile.id, {
+      targetId: best ? best.profile.id : null,
+      until: this.flagWaveTime + RETARGET_SEC,
+    });
+    return best;
+  }
+
+  /** Enemy station this gunner should shoot at, when no nearby vehicle is a bigger threat. */
+  private pickSiegeStation(unit: CombatUnit, target: CombatUnit | null, playerAutoFire: boolean): ArenaStationRuntime | null {
+    const isPlayer = unit.profile.id === 0;
+    const distTo = (x: number, z: number) => Math.hypot(x - unit.vehicle.posX, z - unit.vehicle.posZ);
+    if (target && (isPlayer || distTo(target.vehicle.posX, target.vehicle.posZ) < 60)) return null;
+    const isEnemy = (st: ArenaStationRuntime | undefined): st is ArenaStationRuntime =>
+      st !== undefined &&
+      st.owner !== 'neutral' &&
+      st.owner !== unit.profile.team &&
+      distTo(st.x, st.z) <= STATION_SIEGE_FIRE_RANGE;
+    if (!isPlayer) {
+      const st = unit.siegeStationId != null ? this.stations[unit.siegeStationId] : undefined;
+      return isEnemy(st) ? st : null;
+    }
+    if (!playerAutoFire) return null;
+    // Alone the shield absorbs almost everything, so only auto-fire once an ally has joined
+    let best: ArenaStationRuntime | null = null;
+    for (const st of this.stations) {
+      if (!isEnemy(st) || st.siegeAllies < 2) continue;
+      if (!best || distTo(st.x, st.z) < distTo(best.x, best.z)) best = st;
     }
     return best;
   }
@@ -2590,9 +2720,9 @@ export class CombatSystem {
     let bestDist = Infinity;
     for (let i = 0; i < this.rockets.length; i++) {
       const r = this.rockets[i];
-      if (!r.active) continue;
-      const owner = this.units[r.ownerId];
-      if (!owner || owner.profile.team === unit.profile.team) continue;
+      if (!r.active || r.isNuke) continue;
+      const ownerTeam = this.getOwnerTeam(r.ownerId);
+      if (!ownerTeam || ownerTeam === unit.profile.team) continue;
 
       const dSelf = Math.hypot(r.x - unit.vehicle.posX, r.y - (unit.vehicle.posY + 1.5), r.z - unit.vehicle.posZ);
       if (dSelf > interceptRange) continue;
@@ -3269,6 +3399,8 @@ export class CombatSystem {
     if (!unit) {
       return computeWeaponsMagnifier(createInitialStationLevels(), []);
     }
+    const cached = this.magnifierCache.get(unitId);
+    if (cached && cached.until > this.flagWaveTime) return cached.snapshot;
     const mates: StationLevels[] = [];
     for (const other of this.units) {
       if (!other.alive || other.profile.id === unitId) continue;
@@ -3282,7 +3414,9 @@ export class CombatSystem {
         mates.push(other.stationLevels);
       }
     }
-    return computeWeaponsMagnifier(unit.stationLevels, mates);
+    const snapshot = computeWeaponsMagnifier(unit.stationLevels, mates);
+    this.magnifierCache.set(unitId, { snapshot, until: this.flagWaveTime + RETARGET_SEC });
+    return snapshot;
   }
 
   public getStationTurretsTotal(): number {
@@ -3305,6 +3439,8 @@ export class CombatSystem {
     damageTaken: number;
     activeLocks: number;
     kills: number;
+    weaponLabel: string;
+    overheated: boolean;
   } | null {
     const player = this.units[0];
     if (!player) return null;
@@ -3333,6 +3469,8 @@ export class CombatSystem {
       damageTaken: Math.round(best.damageTaken),
       activeLocks: best.activeLocks,
       kills: best.kills,
+      weaponLabel: getStationWeapon(best.type).label,
+      overheated: best.overheatTimer > 0,
     };
   }
 
@@ -3355,6 +3493,9 @@ export class CombatSystem {
     distM: number;
     threatLevel: TurretThreatColor;
     decodedCooldownSec: number;
+    weaponLabel: string;
+    overheated: boolean;
+    heatPct: number;
   } | null {
     const player = this.units[0];
     if (!player) return null;
@@ -3388,6 +3529,9 @@ export class CombatSystem {
       distM: Math.round(bestDist),
       threatLevel: best.threatLevel,
       decodedCooldownSec: Math.ceil(best.decodedDisableTimer),
+      weaponLabel: getStationWeapon(best.type).label,
+      overheated: best.overheatTimer > 0,
+      heatPct: Math.round(best.weaponHeat * 100),
     };
   }
 
@@ -3424,6 +3568,7 @@ export class CombatSystem {
     st.damageTaken += appliedDmg;
     st.structureHp = Math.max(0, st.structureHp - appliedDmg);
     st.siegeFlash = shieldedSolo ? 1.0 : 0.65;
+    st.repairDelay = STATION_REPAIR_DELAY_SEC;
 
     if (shieldedSolo && attackerId === 0 && this.soloSiegeWarnTimer <= 0) {
       this.soloSiegeWarnTimer = 3.2;
@@ -3442,6 +3587,8 @@ export class CombatSystem {
       st.maxStructureHp = resetHp;
       st.structureHp = resetHp;
       st.siegeFlash = 0;
+      st.weaponHeat = 0;
+      st.overheatTimer = 0;
       st.shotsFired = 0;
       st.hitsLanded = 0;
       st.damageDealt = 0;
@@ -3452,9 +3599,8 @@ export class CombatSystem {
       st.lastRangeBand = 'IDLE';
       st.threatLevel = 'green';
       st.decodedDisableTimer = 0;
-      this.teamScores[winTeam] = Math.min(TEAM_TARGET_SCORE, this.teamScores[winTeam] + 3);
-      this.statusBanner = `${getTeamDisplayName(winTeam)} BREACHED ${st.name.toUpperCase()} (+3 PTS · TURRETS RESET)`;
-      this.statusBannerTimer = 4.0;
+      this.awardPoints(winTeam, 3);
+      this.announce(`${getTeamDisplayName(winTeam)} BREACHED ${st.name.toUpperCase()} (+3 PTS · TURRETS RESET)`, 4.0);
       this.triggerHyperExplosion(st.x, st.y + 3.2, st.z, attackerId, 'nova', 24, 65, daemons, terrain, callbacks, true);
       if (destroyedTeam === 'alpha') callbacks.onCapture?.(winTeam, st.name);
       else callbacks.onCapture?.(winTeam, st.name);
@@ -3531,10 +3677,10 @@ export class CombatSystem {
     const shieldMitigation = Math.max(0.32, 1 - unit.shieldLevel * 0.045 - unit.superTitanLevel * 0.035);
     const circleDefenseMult = this.circleLockActive && unit.profile.team === 'alpha' ? 0.35 : 1.0;
     const fullStopShieldMult = unit.profile.id === 0 && this.playerFullStopLock ? 0.18 : 1.0;
-    const fullStopPowerMult = attackerId === 0 && this.playerFullStopLock ? 5.0 : 1.0;
+    const fullStopPowerMult = attackerId === 0 && this.playerFullStopLock ? FULL_STOP_POWER_MULT : 1.0;
     const magMult =
       isEnemyHit && attackerId >= 0 && attackerUnit
-        ? Math.min(24.0, 1 + (this.getUnitMagnifier(attackerId).multiplier - 1) * 1.26)
+        ? this.getUnitMagnifier(attackerId).multiplier
         : 1.0;
     const effectiveDmg =
       amount *
@@ -3627,7 +3773,7 @@ export class CombatSystem {
     // Machine-gun tire hits slow the struck vehicle for 10 seconds!
     if (
       weaponLabel === 'MG' &&
-      ((hitY < unit.vehicle.posY + 0.58 && Math.abs(localRight) > 0.36) || Math.random() < 0.28)
+      ((hitY < unit.vehicle.posY + 0.58 && Math.abs(localRight) > 0.36) || Math.random() < 0.06)
     ) {
       const tireKey: CarPartKey =
         localFwd >= 0 ? (localRight < 0 ? 'tireFL' : 'tireFR') : (localRight < 0 ? 'tireRL' : 'tireRR');
@@ -3898,27 +4044,13 @@ export class CombatSystem {
       const killer = this.units[attackerId];
       if (killer && attackerId !== unit.profile.id && killer.profile.team !== unit.profile.team) {
         killer.kills++;
-        if (!this.winnerTeam) {
-          const kTeam = killer.profile.team;
-          this.teamScores[kTeam] = Math.min(TEAM_TARGET_SCORE, this.teamScores[kTeam] + KILL_POINTS);
-          if (this.teamScores[kTeam] >= TEAM_TARGET_SCORE) {
-            this.winnerTeam = kTeam;
-            this.statusBanner = kTeam === 'alpha' ? 'TEAM AIM WINS (100 PTS)!' : 'TEAM FAME WINS (100 PTS)!';
-            this.statusBannerTimer = 9.0;
-          }
-        }
+        this.awardPoints(killer.profile.team, KILL_POINTS);
       }
       const stationKiller = attackerId <= -100 ? this.stations.find((s) => s.id === -100 - attackerId) : undefined;
       if (stationKiller) {
         stationKiller.kills += 1;
-        if (!this.winnerTeam && stationKiller.owner !== 'neutral' && stationKiller.owner !== unit.profile.team) {
-          const sTeam = stationKiller.owner;
-          this.teamScores[sTeam] = Math.min(TEAM_TARGET_SCORE, this.teamScores[sTeam] + KILL_POINTS);
-          if (this.teamScores[sTeam] >= TEAM_TARGET_SCORE) {
-            this.winnerTeam = sTeam;
-            this.statusBanner = sTeam === 'alpha' ? 'TEAM AIM WINS (100 PTS)!' : 'TEAM FAME WINS (100 PTS)!';
-            this.statusBannerTimer = 9.0;
-          }
+        if (stationKiller.owner !== 'neutral' && stationKiller.owner !== unit.profile.team) {
+          this.awardPoints(stationKiller.owner, KILL_POINTS);
         }
       }
       const kName = killer ? killer.profile.name : stationKiller ? `${stationKiller.name.toUpperCase()} TURRET` : 'ARENA';
@@ -4044,17 +4176,23 @@ export class CombatSystem {
       }
 
       // Update enemy siege ally count + self-repair regen + SMART MULTI-TARGET defense turrets!
+      if (st.repairDelay > 0) st.repairDelay = Math.max(0, st.repairDelay - dt);
       if (st.siegeFlash > 0) st.siegeFlash = Math.max(0, st.siegeFlash - dt * 2.2);
       if (st.decodedDisableTimer > 0) {
         st.decodedDisableTimer = Math.max(0, st.decodedDisableTimer - dt);
       }
       const isDecodedOffline = st.decodedDisableTimer > 0;
       // Higher-skill power stations passively self-repair when not under active impact flash
-      if (!isDecodedOffline && st.turretLevel > 0 && st.siegeFlash <= 0.05 && st.structureHp < st.maxStructureHp) {
+      if (!isDecodedOffline && st.turretLevel > 0 && st.repairDelay <= 0 && st.structureHp < st.maxStructureHp) {
         st.structureHp = Math.min(st.maxStructureHp, st.structureHp + (4 + st.turretLevel * 3.8) * dt);
       }
 
-      const turretRange = computeStationRange(st.turretLevel);
+      const weapon = getStationWeapon(st.type);
+      const turretRange = getStationWeaponRange(st.type, st.turretLevel);
+      if (st.overheatTimer > 0) {
+        st.overheatTimer = Math.max(0, st.overheatTimer - dt);
+        st.weaponHeat = st.overheatTimer / STATION_OVERHEAT_SEC;
+      }
       const smartTargets: Array<{ unit: CombatUnit; dist: number; score: number }> = [];
       let nearestEnemy: CombatUnit | null = null;
       let nearestEnemyDist = turretRange * 1.25;
@@ -4068,7 +4206,7 @@ export class CombatSystem {
           const d = Math.hypot(u.vehicle.posX - st.x, u.vehicle.posZ - st.z);
           if (d <= 125) enemiesNear += 1;
           if (d < turretRange * 1.25) approachingOuter = true;
-          if (!isDecodedOffline && d < turretRange) {
+          if (!isDecodedOffline && d < turretRange && d >= weapon.minRange) {
             // Smart proximity + threat scoring: rushers, flag carriers, wounded foes & active siegers
             const hpRatio = Math.max(0, Math.min(1, u.hp / Math.max(1, u.maxHp)));
             const isFlagCarrier =
@@ -4078,7 +4216,8 @@ export class CombatSystem {
               proxScore +
               (isFlagCarrier ? 180 : 0) +
               (1 - hpRatio) * 85 +
-              (d <= 95 ? 95 : 0);
+              (d <= 95 ? 95 : 0) +
+              (st.trackTargetId === u.profile.id ? 60 : 0); // commit to one target instead of flickering
             smartTargets.push({ unit: u, dist: d, score });
           }
           if (d < nearestEnemyDist) {
@@ -4088,7 +4227,7 @@ export class CombatSystem {
         }
         smartTargets.sort((a, b) => b.score - a.score);
         st.siegeAllies = enemiesNear;
-        st.activeLocks = isDecodedOffline ? 0 : Math.min(st.turretLevel, smartTargets.length);
+        st.activeLocks = isDecodedOffline ? 0 : Math.min(getStationTargetCount(st.turretLevel), smartTargets.length);
         // Red / Green / Blue approaching-enemy indicator logic
         st.threatLevel =
           nearestEnemy && nearestEnemyDist < 65
@@ -4105,155 +4244,31 @@ export class CombatSystem {
           st.lastRangeBand = 'IDLE';
         }
 
-        // Fire active smart station defense turrets across MULTIPLE enemies & proximity bands!
-        if (!isDecodedOffline && st.turretLevel > 0 && smartTargets.length > 0) {
-          st.turretFireCooldown -= dt;
-          if (st.turretFireCooldown <= 0) {
-            st.turretFireCooldown = Math.max(0.16, 0.96 - st.turretLevel * 0.075);
-            const turretPoolSize = Math.max(1, Math.min(st.visual?.defenseTurrets.length ?? 10, st.turretLevel));
-            const activeShots = Math.min(turretPoolSize, Math.max(1, Math.ceil(st.turretLevel * 0.75)));
-            const teamBoltHex = st.owner === 'alpha' ? 0xffa62b : 0xff3b47;
-            const vScale = st.visual?.visualScale ?? 1;
-            const baseBoltDmg = computeStationTurretDamage(st.turretLevel);
+        const primaryId = smartTargets.length > 0 ? smartTargets[0].unit.profile.id : null;
+        st.trackSec = primaryId !== null && primaryId === st.trackTargetId ? st.trackSec + dt : 0;
+        st.trackTargetId = primaryId;
 
-            for (let sIdx = 0; sIdx < activeShots; sIdx++) {
-              const tIdx = (sIdx + Math.floor(this.flagWaveTime * 2.2)) % turretPoolSize;
-              const tObj = st.visual?.defenseTurrets[tIdx];
-              const tgtEntry = smartTargets[(sIdx + tIdx) % smartTargets.length];
-              const targetUnit = tgtEntry.unit;
-              const targetDist = tgtEntry.dist;
-              const ox = st.x + (tObj ? tObj.baseLocal.x * vScale : 0);
-              const oy = st.y + (tObj ? tObj.baseLocal.y * vScale : 4.6);
-              const oz = st.z + (tObj ? tObj.baseLocal.z * vScale : 0);
-
-              // Proximity-adaptive ballistics: close burst, mid autocannon, long rail-bolt!
-              const isClose = targetDist < 52;
-              const isLong = targetDist >= 135;
-              const boltSpd = (205 + st.turretLevel * 14) * (isLong ? 1.25 : 1.0);
-              const spread = isClose ? 0.008 : isLong ? 0.01 : 0.016;
-              const dmgMult = isClose ? 1.18 : isLong ? 1.12 : 1.0;
-
-              const lead = computeLeadInterceptPoint(
-                ox, oy, oz, boltSpd,
-                targetUnit.vehicle.posX,
-                targetUnit.vehicle.posY + 1.0,
-                targetUnit.vehicle.posZ,
-                targetUnit.vehicle.velX,
-                targetUnit.vehicle.velY,
-                targetUnit.vehicle.velZ,
-                2,
-              );
-              const dx = lead.x - ox;
-              const dy = lead.y - oy;
-              const dz = lead.z - oz;
-              const invL = 1 / (Math.hypot(dx, dy, dz) || 1);
-              const nx = dx * invL;
-              const ny = dy * invL;
-              const nz = dz * invL;
-
-              // Twin-barrel side-by-side offset salvo!
-              const sideX = -nz * 0.35;
-              const sideZ = nx * 0.35;
-              for (const bSide of [-1, 1]) {
-                const bolt = this.tracers.find((tr) => !tr.active);
-                if (!bolt) break;
-                const sx = ox + sideX * bSide + nx * 2.4;
-                const sy = oy + ny * 2.4;
-                const sz = oz + sideZ * bSide + nz * 2.4;
-                bolt.active = true;
-                bolt.ownerId = -100 - st.id;
-                bolt.x = sx;
-                bolt.y = sy;
-                bolt.z = sz;
-                bolt.vx = (nx + (Math.random() - 0.5) * spread) * boltSpd;
-                bolt.vy = (ny + (Math.random() - 0.5) * spread) * boltSpd;
-                bolt.vz = (nz + (Math.random() - 0.5) * spread) * boltSpd;
-                bolt.life = isLong ? 1.65 : 1.35;
-                bolt.damage = Math.round(baseBoltDmg * dmgMult);
-                bolt.colorNum = teamBoltHex;
-                (bolt.mesh.material as THREE.MeshBasicMaterial).color.setHex(teamBoltHex);
-                bolt.mesh.scale.set(isLong ? 1.6 : 1.95, isLong ? 1.6 : 1.95, isLong ? 6.4 : 5.2);
-                bolt.mesh.position.set(sx, sy, sz);
-                _vC.set(sx + nx, sy + ny, sz + nz);
-                bolt.mesh.lookAt(_vC);
-                bolt.mesh.visible = true;
-                bolt.shadowMesh.visible = true;
-                st.shotsFired += 1;
-              }
-
-              // Trigger turret barrel recoil, glowing muzzle flash starburst & fiery smoke blast particles
-              if (tObj) {
-                tObj.recoil = 0.52;
-                tObj.muzzleFlashTimer = 0.095;
-                tObj.muzzleFlash.visible = true;
-                tObj.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
-                tObj.muzzleFlash.scale.setScalar(1.35 + Math.random() * 0.65);
-              }
-
-              if (this.isPointVisible(ox, oy, oz, 12)) {
-                const mx = ox + nx * 2.6;
-                const my = oy + ny * 2.6;
-                const mz = oz + nz * 2.6;
-                for (let fp = 0; fp < 4; fp++) {
-                  const isSmoke = fp >= 2;
-                  emitCustomParticle(
-                    daemons,
-                    mx, my, mz,
-                    nx * (isSmoke ? 6 + Math.random() * 6 : 20 + Math.random() * 14) + (Math.random() - 0.5) * 4,
-                    ny * (isSmoke ? 3 : 12) + Math.random() * 3.5,
-                    nz * (isSmoke ? 6 + Math.random() * 6 : 20 + Math.random() * 14) + (Math.random() - 0.5) * 4,
-                    isSmoke ? 0.36 : 1.0,
-                    isSmoke ? 0.34 : st.owner === 'alpha' ? 0.72 : 0.34,
-                    isSmoke ? 0.32 : st.owner === 'alpha' ? 0.16 : 0.28,
-                    isSmoke ? 1.45 + Math.random() * 0.7 : 0.75 + Math.random() * 0.45,
-                    isSmoke ? 0.65 : 0.22,
-                    isSmoke ? 1.6 : 2.8,
-                    isSmoke ? -1.4 : 3.2,
-                    isSmoke ? 6 : 5,
-                  );
-                }
-              }
-
-              // Launch smart homing defense interceptor rockets on LV 2+ stations (faster as skill climbs!)
-              const rocketMod = Math.max(2, 8 - Math.floor(st.turretLevel / 2));
-              if (sIdx === 0 && st.turretLevel >= 2 && Math.floor(this.flagWaveTime * 10) % rocketMod === 0) {
-                const slot = this.rockets.find((r) => !r.active);
-                if (slot) {
-                  slot.active = true;
-                  slot.ownerId = -100 - st.id;
-                  slot.weapon = st.owner === 'alpha' ? 'napalm' : 'acid';
-                  slot.x = ox + nx * 2.2;
-                  slot.y = oy + 0.8;
-                  slot.z = oz + nz * 2.2;
-                  slot.vx = nx * (78 + st.turretLevel * 4);
-                  slot.vy = ny * (78 + st.turretLevel * 4) + 4.5;
-                  slot.vz = nz * (78 + st.turretLevel * 4);
-                  slot.life = 2.8;
-                  slot.smokeTimer = 0;
-                  slot.blastColor = st.owner === 'alpha' ? 0xff7a18 : 0xff2a4d;
-                  slot.blastSecondary = 0xfff0cc;
-                  slot.scorchHex = 0x10141a;
-                  slot.comicWord = st.turretLevel >= 6 ? 'OVERKILL!' : 'DEFENSE!';
-                  slot.targetId = targetUnit.profile.id;
-                  slot.isSuper = false;
-                  slot.powerMult = 1.15 + st.turretLevel * 0.16;
-                  slot.homingBonus = 1.45 + st.turretLevel * 0.08;
-                  slot.precisePath = true;
-                  (slot.flameMesh.material as THREE.MeshBasicMaterial).color.setHex(slot.blastColor);
-                  slot.mesh.scale.setScalar(1.35 + st.turretLevel * 0.04);
-                  slot.mesh.position.set(slot.x, slot.y, slot.z);
-                  _vC.set(slot.x + nx, slot.y + ny, slot.z + nz);
-                  slot.mesh.lookAt(_vC);
-                  slot.mesh.visible = true;
-                  slot.shadowMesh.visible = true;
-                }
-              }
-            }
+        if (!isDecodedOffline && st.turretLevel > 0) {
+          if (weapon.healPerSec > 0) this.repairNearbyAllies(st, weapon.healPerSec, dt);
+          st.turretFireCooldown = Math.max(0, st.turretFireCooldown - dt);
+          if (smartTargets.length === 0 && st.overheatTimer <= 0) {
+            st.weaponHeat = Math.max(0, st.weaponHeat - dt * 0.25);
+          }
+          if (
+            smartTargets.length > 0 &&
+            st.overheatTimer <= 0 &&
+            st.turretFireCooldown <= 0 &&
+            st.trackSec >= weapon.aimSec
+          ) {
+            this.fireStationVolley(st, smartTargets, terrain, daemons);
           }
         }
       } else {
         st.siegeAllies = 0;
         st.activeLocks = 0;
+        st.trackTargetId = null;
+        st.trackSec = 0;
+        st.weaponHeat = 0;
         st.lastTargetName = null;
         st.lastRangeBand = 'IDLE';
         // Even neutral stations show Blue if any unit is approaching, else Green
@@ -4298,7 +4313,8 @@ export class CombatSystem {
             td.muzzleFlash.visible = false;
           }
 
-          const assigned = smartTargets.length > 0 ? smartTargets[t % smartTargets.length].unit : null;
+          const lockCount = Math.min(getStationTargetCount(st.turretLevel), smartTargets.length);
+          const assigned = lockCount > 0 && st.overheatTimer <= 0 ? smartTargets[t % lockCount].unit : null;
           if (assigned) {
             const wx = st.x + td.baseLocal.x * vScale;
             const wy = st.y + td.baseLocal.y * vScale;
@@ -4382,7 +4398,7 @@ export class CombatSystem {
       if (st.visual) {
         const neonHex = st.visual.neonColorHex;
         const baseColor = st.owner === 'alpha'
-          ? 0x3b9eff
+          ? 0xff7a18
           : st.owner === 'bravo'
             ? 0xff4646
             : neonHex;
@@ -4403,7 +4419,7 @@ export class CombatSystem {
         st.visual.haloMat.opacity = st.contested ? 0.46 : ready ? 0.3 : 0.1;
         st.visual.shaftMat.color.setHex(neonHex);
         st.visual.shaftMat.opacity = ready ? 0.2 : 0.08;
-        const progColor = st.captureProgress >= 0 ? 0x3b9eff : 0xff4646;
+        const progColor = st.captureProgress >= 0 ? 0xff7a18 : 0xff4646;
         st.visual.captureRingMat.color.setHex(progColor);
         st.visual.captureRingMat.opacity = Math.min(0.85, Math.abs(st.captureProgress) * 0.85 + 0.08);
         const ringScale = 0.25 + Math.abs(st.captureProgress) * 0.75;
@@ -4713,14 +4729,10 @@ export class CombatSystem {
                 if (this.decodeProgressSec >= requiredDecodeSec) {
                   // DECODE COMPLETE: 30s neutral lock + instant gun deactivation!
                   this.deactivateStationToNeutral(decodeTarget, DECODED_NEUTRAL_LOCK_SECONDS);
-                  this.teamScores[unit.profile.team] = Math.min(
-                    TEAM_TARGET_SCORE,
-                    this.teamScores[unit.profile.team] + 2,
-                  );
-                  this.statusBanner = isDoubleHere
+                  this.awardPoints(unit.profile.team, 2);
+                  this.announce(isDoubleHere
                     ? `DOUBLE DECODED ${decodeTarget.name.toUpperCase()} (3s) — NEUTRAL 30s · GUNS DEACTIVATED (+2 PTS)!`
-                    : `DECODED ${decodeTarget.name.toUpperCase()} LV ${targetLv} — NEUTRAL 30s · GUNS DEACTIVATED (+2 PTS)!`;
-                  this.statusBannerTimer = 4.2;
+                    : `DECODED ${decodeTarget.name.toUpperCase()} LV ${targetLv} — NEUTRAL 30s · GUNS DEACTIVATED (+2 PTS)!`, 4.2);
                   if (this.isPointVisible(decodeTarget.x, decodeTarget.y + 3.0, decodeTarget.z, 14)) {
                     for (let k = 0; k < 18; k++) {
                       const a = (k / 18) * Math.PI * 2;
@@ -5105,7 +5117,7 @@ export class CombatSystem {
             if (dHome <= 8.2) {
               const team = carrier.profile.team;
               carrier.captures++;
-              this.teamScores[team] = Math.min(TEAM_TARGET_SCORE, this.teamScores[team] + FLAG_CAPTURE_POINTS);
+              this.awardPoints(team, FLAG_CAPTURE_POINTS);
               this.flagStates[side] = 'home';
               this.flagCarriers[side] = null;
               this.flagPickupCooldowns[side] = 1.2;
@@ -5123,14 +5135,10 @@ export class CombatSystem {
                 );
               }
 
-              if (this.teamScores[team] >= TEAM_TARGET_SCORE) {
-                this.winnerTeam = team;
-                this.statusBanner = team === 'alpha' ? 'TEAM AIM WINS (100 PTS)!' : 'TEAM FAME WINS (100 PTS)!';
-                this.statusBannerTimer = 9.0;
-              } else {
-                this.statusBanner = `${getTeamDisplayName(team)} CAPTURES FLAG (+${FLAG_CAPTURE_POINTS}) · ${this.teamScores.alpha}–${this.teamScores.bravo}`;
-                this.statusBannerTimer = 3.5;
-              }
+              this.announce(
+                `${getTeamDisplayName(team)} CAPTURES FLAG (+${FLAG_CAPTURE_POINTS}) · ${this.teamScores.alpha}–${this.teamScores.bravo}`,
+                3.5,
+              );
             }
           }
         }
@@ -5189,7 +5197,9 @@ export class CombatSystem {
     for (const unit of this.units) {
       if (unit.ejectCooldown > 0) unit.ejectCooldown = Math.max(0, unit.ejectCooldown - dt);
       if (unit.lastHitTimer > 0) unit.lastHitTimer = Math.max(0, unit.lastHitTimer - dt);
-      const cdRate = 1 + unit.reloadLevel * 0.08 + unit.superNovaLevel * 0.1;
+      const cdRate =
+        (1 + unit.reloadLevel * 0.08 + unit.superNovaLevel * 0.1) /
+        this.getUnitMagnifier(unit.profile.id).cooldownFactor;
       if (unit.powerCooldown > 0) unit.powerCooldown = Math.max(0, unit.powerCooldown - dt * cdRate);
       if (unit.superRocketCooldown > 0) unit.superRocketCooldown = Math.max(0, unit.superRocketCooldown - dt * cdRate);
       if (unit.damageFlash > 0) unit.damageFlash = Math.max(0, unit.damageFlash - dt);
@@ -5705,6 +5715,7 @@ export class CombatSystem {
 
       const incomingRocket = gunnerInside ? this.pickIncomingRocket(unit, terrain) : null;
       const target = this.pickBestTarget(unit);
+      const siegeStation = this.pickSiegeStation(unit, target, playerAutoFire);
       unit.targetId = target ? target.profile.id : null;
 
       if (gunnerInside && incomingRocket) {
@@ -5732,6 +5743,34 @@ export class CombatSystem {
             : 0;
           this.fireTracer(unit, daemons, callbacks, playerDist);
           unit.fireCooldown = 0.082;
+        }
+      } else if (gunnerInside && siegeStation) {
+        const dx = siegeStation.x - unit.vehicle.posX;
+        const dy = siegeStation.y + 5 - (unit.vehicle.posY + 1.8);
+        const dz = siegeStation.z - unit.vehicle.posZ;
+        const dist = Math.hypot(dx, dz);
+        const diffY = wrapAngle(wrapAngle(Math.atan2(dx, dz) - unit.vehicle.yaw) - unit.turretYaw);
+        const slew = 7.15 * proxMult;
+        unit.turretYaw = wrapAngle(unit.turretYaw + Math.max(-slew * dt, Math.min(slew * dt, diffY)));
+        const desiredPitch = Math.max(-0.44, Math.min(0.46, Math.atan2(dy, Math.max(1, dist))));
+        unit.turretPitch += (desiredPitch - unit.turretPitch) * Math.min(1, dt * 12.6);
+        unit.rig.turretYawPivot.rotation.y = unit.turretYaw;
+        unit.rig.turretPitchPivot.rotation.x = -unit.turretPitch;
+        unit.targetId = null;
+        unit.lockTargetId = null;
+        unit.lockProgress = 0;
+
+        const aligned = Math.abs(diffY) < 0.12;
+        if (aligned && unit.fireCooldown <= 0) {
+          const playerDist = player
+            ? Math.hypot(unit.vehicle.posX - player.vehicle.posX, unit.vehicle.posZ - player.vehicle.posZ)
+            : 0;
+          this.fireTracer(unit, daemons, callbacks, playerDist);
+          unit.fireCooldown = (isPlayerUnit ? 0.068 : 0.12) * Math.max(0.55, 1 - unit.gunsLevel * 0.045);
+        }
+        // Bots spend standard rockets on the siege; the player keeps theirs for manual use
+        if (!isPlayerUnit && aligned && unit.powerCooldown <= 0 && dist < 90) {
+          this.fireRocket(unit, daemons, terrain, callbacks, false);
         }
       } else if (gunnerInside && target) {
         const dx = target.vehicle.posX - unit.vehicle.posX;
@@ -5881,236 +5920,13 @@ export class CombatSystem {
     }
 
     // 2. Step tracers + moving ground shadows + dust impact geysers + armor hits
+    // Fast bolts cover several metres per frame, so move them in short sub-steps to keep hits
+    // consistent at any frame rate
     for (const t of this.tracers) {
       if (!t.active) continue;
-      t.life -= dt;
-      if (t.life <= 0) {
-        t.active = false;
-        t.mesh.visible = false;
-        t.shadowMesh.visible = false;
-        continue;
-      }
-      t.x += t.vx * dt;
-      t.y += t.vy * dt;
-      t.z += t.vz * dt;
-      t.vy -= 9.8 * dt; // realistic heavy ballistic bullet drop
-
-      t.mesh.position.set(t.x, t.y, t.z);
-      _vC.set(t.x + t.vx, t.y + t.vy, t.z + t.vz);
-      t.mesh.lookAt(_vC);
-
-      // Update tracer ground shadow directly beneath the bolt!
-      const gy = sampleTerrainHeight(terrain, t.x, t.z);
-      t.shadowMesh.position.set(t.x, gy + 0.08, t.z);
-      t.shadowMesh.rotation.y = Math.atan2(t.vx, t.vz);
-
-      // Check terrain impact -> BULLETS LIFT UP DUST!
-      if (t.y <= gy + 0.12) {
-        t.active = false;
-        t.mesh.visible = false;
-        t.shadowMesh.visible = false;
-        const surf = sampleTerrain(terrain, t.x, t.z).surface;
-        const sp = SURFACE_PROPS[surf];
-        // Crisp vertical dust plume kicked up by bullet impact
-        for (let i = 0; i < 3; i++) {
-          emitCustomParticle(
-            daemons,
-            t.x + (Math.random() - 0.5) * 0.4,
-            gy + 0.16,
-            t.z + (Math.random() - 0.5) * 0.4,
-            (Math.random() - 0.5) * 4.0,
-            3.5 + Math.random() * 5.2,
-            (Math.random() - 0.5) * 4.0,
-            sp.particleColor[0], sp.particleColor[1], sp.particleColor[2],
-            0.95 + Math.random() * 0.9,
-            0.55 + Math.random() * 0.45,
-            1.9,
-            4.5,
-            0,
-          );
-        }
-        // Small spark ricochet if hitting rock
-        if (surf === 'rock') {
-          _tmpCol.setHex(t.colorNum);
-          emitCustomParticle(
-            daemons, t.x, gy + 0.25, t.z,
-            (Math.random() - 0.5) * 9, 6 + Math.random() * 5, (Math.random() - 0.5) * 9,
-            _tmpCol.r, _tmpCol.g, _tmpCol.b, 0.35, 0.25, 1.0, 14, 5,
-          );
-        }
-        continue;
-      }
-
-      // Check mid-air shootdown of enemy rockets by machine gun tracers!
-      let hitRocket = false;
-      const tOwner = this.units[t.ownerId];
-      if (tOwner) {
-        for (let ri = 0; ri < this.rockets.length; ri++) {
-          const r = this.rockets[ri];
-          if (!r.active) continue;
-          const rOwner = this.units[r.ownerId];
-          if (!rOwner || rOwner.profile.team === tOwner.profile.team) continue;
-          const rdx = t.x - r.x;
-          const rdy = t.y - r.y;
-          const rdz = t.z - r.z;
-          if (rdx * rdx + rdy * rdy + rdz * rdz < 3.8 * 3.8) {
-            r.active = false;
-            r.mesh.visible = false;
-            r.mesh.scale.setScalar(1);
-            r.shadowMesh.visible = false;
-            t.active = false;
-            t.mesh.visible = false;
-            t.shadowMesh.visible = false;
-            for (let p = 0; p < 12; p++) {
-              emitCustomParticle(
-                daemons,
-                r.x, r.y, r.z,
-                (Math.random() - 0.5) * 18,
-                (Math.random() - 0.5) * 18,
-                (Math.random() - 0.5) * 18,
-                1.0, p % 2 === 0 ? 0.85 : 0.42, 0.16,
-                0.9 + Math.random() * 0.7,
-                0.45 + Math.random() * 0.25,
-                2.0,
-                4.0,
-                5,
-              );
-            }
-            this.killFeed.unshift({
-              id: this.killSeq++,
-              killerName: tOwner.profile.name,
-              killerColor: tOwner.profile.team === 'alpha' ? '#ff8c1a' : '#ff4554',
-              victimName: 'ROCKET',
-              victimColor: '#ffcc55',
-              weapon: 'INTERCEPT',
-              assetKind: 'intercept',
-              ttl: 5.0,
-            });
-            if (this.killFeed.length > 4) this.killFeed.pop();
-            if (tOwner.profile.id === 0) {
-              this.statusBanner = 'ENEMY ROCKET INTERCEPTED!';
-              this.statusBannerTimer = 2.4;
-            }
-            callbacks.onExplosion(r.x, r.y, r.z, 0.28, r.weapon);
-            hitRocket = true;
-            break;
-          }
-        }
-      }
-      if (hitRocket) continue;
-
-      // Check tracer hit against enemy Power Station superstructures (must summon teammates to breach!)
-      if (t.ownerId >= 0) {
-        const tUnitOwner = this.units[t.ownerId];
-        if (tUnitOwner) {
-          let hitStation = false;
-          for (const st of this.stations) {
-            if (st.owner === 'neutral' || st.owner === tUnitOwner.profile.team) continue;
-            const dxs = t.x - st.x;
-            const dzs = t.z - st.z;
-            if (dxs * dxs + dzs * dzs <= (st.radius * 0.58) ** 2 && t.y >= st.y && t.y <= st.y + 18) {
-              this.damageStationSuperstructure(st, t.damage, t.ownerId, daemons, terrain, callbacks);
-              t.active = false;
-              t.mesh.visible = false;
-              t.shadowMesh.visible = false;
-              hitStation = true;
-              break;
-            }
-          }
-          if (hitStation) continue;
-        }
-      }
-
-      // Check hit against buggies (including lethal driver & gunner headshots!)
-      for (const unit of this.units) {
-        if (!unit.alive || unit.profile.id === t.ownerId) continue;
-        if (t.ownerId <= -100) {
-          const stOwner = this.stations[-100 - t.ownerId];
-          if (stOwner && stOwner.owner === unit.profile.team) continue;
-        }
-        const owner = t.ownerId >= 0 ? this.units[t.ownerId] : undefined;
-        if (owner && owner.profile.team === unit.profile.team) continue; // no friendly fire!
-
-        // Check exact world-space driver & gunner helmet spheres first
-        const sinU = Math.sin(unit.vehicle.yaw);
-        const cosU = Math.cos(unit.vehicle.yaw);
-        const driverInside = unit.crew[0].state === 'inside';
-        const gunnerInside = unit.crew[1].state === 'inside';
-        const dHeadX = unit.vehicle.posX + 0.24 * cosU - 0.14 * sinU;
-        const dHeadY = unit.vehicle.posY + 0.87;
-        const dHeadZ = unit.vehicle.posZ - 0.24 * sinU - 0.14 * cosU;
-        const gHeadX = unit.vehicle.posX - 0.40 * sinU;
-        const gHeadY = unit.vehicle.posY + 2.02;
-        const gHeadZ = unit.vehicle.posZ - 0.40 * cosU;
-
-        const isDriverHeadshot =
-          driverInside &&
-          (t.x - dHeadX) ** 2 + (t.y - dHeadY) ** 2 + (t.z - dHeadZ) ** 2 < 0.36 * 0.36;
-        const isGunnerHeadshot =
-          gunnerInside &&
-          (t.x - gHeadX) ** 2 + (t.y - gHeadY) ** 2 + (t.z - gHeadZ) ** 2 < 0.36 * 0.36;
-
-        if (isDriverHeadshot || isGunnerHeadshot) {
-          if (owner && owner.profile.id === 0) {
-            this.statusBanner = isGunnerHeadshot ? 'HEADSHOT! GUNNER ELIMINATED' : 'HEADSHOT! DRIVER ELIMINATED';
-            this.statusBannerTimer = 2.8;
-          } else if (unit.profile.id === 0) {
-            this.statusBanner = isGunnerHeadshot ? 'GUNNER HEADSHOT!' : 'DRIVER HEADSHOT!';
-            this.statusBannerTimer = 2.8;
-          }
-          // Instant vehicle takedown!
-          callbacks.onHitConfirm?.(t.ownerId === 0, true);
-          this.applyDamage(
-            unit,
-            unit.maxHp * 2.5,
-            t.x, t.y, t.z,
-            t.ownerId,
-            'HEADSHOT',
-            daemons,
-            callbacks,
-          );
-          t.active = false;
-          t.mesh.visible = false;
-          t.shadowMesh.visible = false;
-          break;
-        }
-
-        const dx = t.x - unit.vehicle.posX;
-        const dy = t.y - (unit.vehicle.posY + 0.55);
-        const dz = t.z - unit.vehicle.posZ;
-        if (dx * dx + dz * dz < 4.4 && Math.abs(dy) < 1.65) {
-          callbacks.onHitConfirm?.(t.ownerId === 0, t.damage >= 18);
-          for (let sp = 0; sp < 4; sp++) {
-            emitCustomParticle(
-              daemons,
-              t.x, t.y, t.z,
-              (Math.random() - 0.5) * 16,
-              3 + Math.random() * 9,
-              (Math.random() - 0.5) * 16,
-              1.0,
-              0.78 + Math.random() * 0.2,
-              0.28,
-              0.38 + Math.random() * 0.25,
-              0.22,
-              1.8,
-              11.0,
-              5,
-            );
-          }
-          this.applyDamage(
-            unit,
-            t.damage,
-            t.x, t.y, t.z,
-            t.ownerId,
-            'MG',
-            daemons,
-            callbacks,
-          );
-          t.active = false;
-          t.mesh.visible = false;
-          t.shadowMesh.visible = false;
-          break;
-        }
+      const steps = Math.max(1, Math.ceil((Math.hypot(t.vx, t.vy, t.vz) * dt) / TRACER_SUBSTEP_M));
+      for (let k = 0; k < steps && t.active; k++) {
+        this.stepTracer(t, dt / steps, terrain, daemons, callbacks);
       }
     }
 
@@ -6266,6 +6082,7 @@ export class CombatSystem {
         const proxSq = r.precisePath ? 13.0 : 8.2;
         for (const unit of this.units) {
           if (!unit.alive || unit.profile.id === r.ownerId) continue;
+          if (unit.profile.team === this.getOwnerTeam(r.ownerId)) continue; // teammates don't block rockets
           const dx = r.x - unit.vehicle.posX;
           const dy = r.y - (unit.vehicle.posY + 0.65);
           const dz = r.z - unit.vehicle.posZ;
@@ -6283,7 +6100,9 @@ export class CombatSystem {
         r.shadowMesh.visible = false;
         const pMult = r.powerMult ?? 1;
         const rOwnerBlast = this.units[r.ownerId];
-        const blastRadMult = 1 + (rOwnerBlast?.blastLevel ?? 0) * 0.1 + (rOwnerBlast?.superNovaLevel ?? 0) * 0.12;
+        const blastRadMult =
+          (1 + (rOwnerBlast?.blastLevel ?? 0) * 0.1 + (rOwnerBlast?.superNovaLevel ?? 0) * 0.12) *
+          (rOwnerBlast ? this.getUnitMagnifier(r.ownerId).blastMultiplier : 1);
         const blastR = (r.isSuper ? 28.5 : 16.8) * pMult * blastRadMult;
         const blastD = (r.isSuper ? SUPER_ROCKET_DIRECT_DAMAGE : ROCKET_DIRECT_DAMAGE) * pMult;
         this.triggerHyperExplosion(r.x, r.y, r.z, r.ownerId, r.weapon, blastR, blastD, daemons, terrain, callbacks, true, r.isSuper);
@@ -6379,6 +6198,412 @@ export class CombatSystem {
     }
 
     void _up;
+  }
+
+  private repairNearbyAllies(st: ArenaStationRuntime, healPerSec: number, dt: number): void {
+    const heal = healPerSec * getStationPowerScale(st.turretLevel) * dt;
+    for (const u of this.units) {
+      if (!u.alive || u.profile.team !== st.owner || u.hp >= u.maxHp) continue;
+      if (Math.hypot(u.vehicle.posX - st.x, u.vehicle.posZ - st.z) > STATION_REPAIR_RADIUS) continue;
+      u.hp = Math.min(u.maxHp, u.hp + heal);
+      u.parts.hull = Math.round((u.hp / u.maxHp) * 100);
+    }
+  }
+
+  /** Fires one volley of the station's own weapon type at every locked target it can see. */
+  private fireStationVolley(
+    st: ArenaStationRuntime,
+    targets: Array<{ unit: CombatUnit; dist: number }>,
+    terrain: TerrainData,
+    daemons: DaemonSystemState,
+  ): void {
+    const weapon = getStationWeapon(st.type);
+    const isMissile = getStationWeaponClass(st.type) === 'missile';
+    const damage = weapon.damage * getStationPowerScale(st.turretLevel);
+    const teamHex = st.owner === 'alpha' ? 0xffa62b : 0xff3b47;
+    const vScale = st.visual?.visualScale ?? 1;
+    const turretCount = Math.max(1, Math.min(st.visual?.defenseTurrets.length ?? 1, st.turretLevel));
+    const maxTargets = getStationTargetCount(st.turretLevel);
+    let engaged = 0;
+
+    for (const { unit: target } of targets) {
+      if (engaged >= maxTargets) break;
+      const turret = st.visual?.defenseTurrets[(engaged + Math.floor(this.flagWaveTime * 2.2)) % turretCount];
+      const ox = st.x + (turret ? turret.baseLocal.x * vScale : 0);
+      const oy = st.y + (turret ? turret.baseLocal.y * vScale : 4.6);
+      const oz = st.z + (turret ? turret.baseLocal.z * vScale : 0);
+      const v = target.vehicle;
+      if (!this.hasLineOfSight(terrain, ox, oy, oz, v.posX, v.posY + 1, v.posZ)) continue;
+
+      const lead = computeLeadInterceptPoint(
+        ox, oy, oz, weapon.speed,
+        v.posX, v.posY + 0.7, v.posZ,
+        v.velX, v.velY, v.velZ,
+        2,
+      );
+      const flightSec = Math.hypot(lead.x - ox, lead.z - oz) / weapon.speed;
+      const dropComp = isMissile ? 0 : 4.9 * flightSec * flightSec; // tracers fall at 9.8 m/s²
+      const dx = lead.x - ox;
+      const dy = lead.y + dropComp - oy;
+      const dz = lead.z - oz;
+      const invL = 1 / (Math.hypot(dx, dy, dz) || 1);
+      const nx = dx * invL;
+      const ny = dy * invL;
+      const nz = dz * invL;
+
+      if (isMissile) {
+        const slot = this.rockets.find((r) => !r.active);
+        if (!slot) break;
+        slot.active = true;
+        slot.isNuke = false;
+        slot.ownerId = -100 - st.id;
+        slot.weapon = st.owner === 'alpha' ? 'napalm' : 'acid';
+        slot.x = ox + nx * 2.2;
+        slot.y = oy + 0.8;
+        slot.z = oz + nz * 2.2;
+        slot.vx = nx * weapon.speed;
+        slot.vy = ny * weapon.speed + 2.5;
+        slot.vz = nz * weapon.speed;
+        slot.life = 3.2;
+        slot.smokeTimer = 0;
+        slot.blastColor = st.owner === 'alpha' ? 0xff7a18 : 0xff2a4d;
+        slot.blastSecondary = 0xfff0cc;
+        slot.scorchHex = 0x10141a;
+        slot.comicWord = 'DEFENSE!';
+        slot.targetId = target.profile.id;
+        slot.isSuper = false;
+        slot.powerMult = damage / ROCKET_DIRECT_DAMAGE;
+        slot.homingBonus = 1 + st.turretLevel * 0.04;
+        slot.precisePath = false;
+        (slot.flameMesh.material as THREE.MeshBasicMaterial).color.setHex(slot.blastColor);
+        slot.mesh.scale.setScalar(1.35);
+        slot.mesh.position.set(slot.x, slot.y, slot.z);
+        _vC.set(slot.x + nx, slot.y + ny, slot.z + nz);
+        slot.mesh.lookAt(_vC);
+        slot.mesh.visible = true;
+        slot.shadowMesh.visible = true;
+        st.shotsFired += 1;
+      } else {
+        const isRail = getStationWeaponClass(st.type) === 'rail';
+        for (let i = 0; i < weapon.projectiles; i++) {
+          const bolt = this.tracers.find((tr) => !tr.active);
+          if (!bolt) break;
+          const side = (i - (weapon.projectiles - 1) * 0.5) * 0.5;
+          bolt.active = true;
+          bolt.ownerId = -100 - st.id;
+          bolt.x = ox - nz * side + nx * 2.4;
+          bolt.y = oy + ny * 2.4;
+          bolt.z = oz + nx * side + nz * 2.4;
+          bolt.vx = (nx + (Math.random() - 0.5) * weapon.spread) * weapon.speed;
+          bolt.vy = (ny + (Math.random() - 0.5) * weapon.spread) * weapon.speed;
+          bolt.vz = (nz + (Math.random() - 0.5) * weapon.spread) * weapon.speed;
+          bolt.life = 1.35;
+          bolt.damage = damage;
+          bolt.colorNum = weapon.empSec > 0 ? 0x7c8cff : teamHex;
+          (bolt.mesh.material as THREE.MeshBasicMaterial).color.setHex(bolt.colorNum);
+          bolt.mesh.scale.set(isRail ? 2.6 : 1.6, isRail ? 2.6 : 1.6, isRail ? 11 : 4.6);
+          bolt.mesh.position.set(bolt.x, bolt.y, bolt.z);
+          _vC.set(bolt.x + nx, bolt.y + ny, bolt.z + nz);
+          bolt.mesh.lookAt(_vC);
+          bolt.mesh.visible = true;
+          bolt.shadowMesh.visible = true;
+          st.shotsFired += 1;
+        }
+      }
+      engaged++;
+
+      if (turret) {
+        turret.recoil = 0.52;
+        turret.muzzleFlashTimer = 0.095;
+        turret.muzzleFlash.visible = true;
+        turret.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+        turret.muzzleFlash.scale.setScalar(1.35 + Math.random() * 0.65);
+      }
+      if (this.isPointVisible(ox, oy, oz, 12)) {
+        for (let fp = 0; fp < 4; fp++) {
+          const smoke = fp >= 2;
+          const spd = smoke ? 9 : 27;
+          emitCustomParticle(
+            daemons,
+            ox + nx * 2.6, oy + ny * 2.6, oz + nz * 2.6,
+            nx * spd + (Math.random() - 0.5) * 4,
+            ny * spd + Math.random() * 3.5,
+            nz * spd + (Math.random() - 0.5) * 4,
+            smoke ? 0.36 : 1.0,
+            smoke ? 0.34 : st.owner === 'alpha' ? 0.72 : 0.34,
+            smoke ? 0.32 : 0.2,
+            smoke ? 1.8 : 0.95,
+            smoke ? 0.65 : 0.22,
+            smoke ? 1.6 : 2.8,
+            smoke ? -1.4 : 3.2,
+            smoke ? 6 : 5,
+          );
+        }
+      }
+    }
+
+    if (engaged === 0) {
+      st.turretFireCooldown = 0.25; // nothing in view: look again shortly
+      return;
+    }
+    // Incoming fire suppresses the gun crew, which rewards coordinated sieges
+    st.turretFireCooldown = weapon.cooldownSec * (st.siegeFlash > 0.3 ? 1.35 : 1);
+    st.weaponHeat += getStationHeatPerVolley(st.type, st.turretLevel);
+    if (st.weaponHeat >= 1) {
+      st.weaponHeat = 1;
+      st.overheatTimer = STATION_OVERHEAT_SEC;
+    }
+  }
+
+  private stepTracer(
+    t: TracerBolt,
+    dt: number,
+    terrain: TerrainData,
+    daemons: DaemonSystemState,
+    callbacks: CombatCallbacks,
+  ): void {
+    t.life -= dt;
+    if (t.life <= 0) {
+      t.active = false;
+      t.mesh.visible = false;
+      t.shadowMesh.visible = false;
+      return;
+    }
+    t.x += t.vx * dt;
+    t.y += t.vy * dt;
+    t.z += t.vz * dt;
+    t.vy -= 9.8 * dt; // realistic heavy ballistic bullet drop
+
+    t.mesh.position.set(t.x, t.y, t.z);
+    _vC.set(t.x + t.vx, t.y + t.vy, t.z + t.vz);
+    t.mesh.lookAt(_vC);
+
+    // Update tracer ground shadow directly beneath the bolt!
+    const gy = sampleTerrainHeight(terrain, t.x, t.z);
+    t.shadowMesh.position.set(t.x, gy + 0.08, t.z);
+    t.shadowMesh.rotation.y = Math.atan2(t.vx, t.vz);
+
+    // Check terrain impact -> BULLETS LIFT UP DUST!
+    if (t.y <= gy + 0.12) {
+      t.active = false;
+      t.mesh.visible = false;
+      t.shadowMesh.visible = false;
+      const surf = sampleTerrain(terrain, t.x, t.z).surface;
+      const sp = SURFACE_PROPS[surf];
+      // Crisp vertical dust plume kicked up by bullet impact
+      for (let i = 0; i < 3; i++) {
+        emitCustomParticle(
+          daemons,
+          t.x + (Math.random() - 0.5) * 0.4,
+          gy + 0.16,
+          t.z + (Math.random() - 0.5) * 0.4,
+          (Math.random() - 0.5) * 4.0,
+          3.5 + Math.random() * 5.2,
+          (Math.random() - 0.5) * 4.0,
+          sp.particleColor[0], sp.particleColor[1], sp.particleColor[2],
+          0.95 + Math.random() * 0.9,
+          0.55 + Math.random() * 0.45,
+          1.9,
+          4.5,
+          0,
+        );
+      }
+      // Small spark ricochet if hitting rock
+      if (surf === 'rock') {
+        _tmpCol.setHex(t.colorNum);
+        emitCustomParticle(
+          daemons, t.x, gy + 0.25, t.z,
+          (Math.random() - 0.5) * 9, 6 + Math.random() * 5, (Math.random() - 0.5) * 9,
+          _tmpCol.r, _tmpCol.g, _tmpCol.b, 0.35, 0.25, 1.0, 14, 5,
+        );
+      }
+      return;
+    }
+
+    // Check mid-air shootdown of enemy rockets by machine gun tracers!
+    let hitRocket = false;
+    const tOwner = this.units[t.ownerId];
+    if (tOwner) {
+      for (let ri = 0; ri < this.rockets.length; ri++) {
+        const r = this.rockets[ri];
+        if (!r.active) continue;
+        if (r.isNuke) continue;
+        const rTeam = this.getOwnerTeam(r.ownerId);
+        if (!rTeam || rTeam === tOwner.profile.team) continue;
+        const rdx = t.x - r.x;
+        const rdy = t.y - r.y;
+        const rdz = t.z - r.z;
+        if (rdx * rdx + rdy * rdy + rdz * rdz < 3.8 * 3.8) {
+          r.active = false;
+          r.mesh.visible = false;
+          r.mesh.scale.setScalar(1);
+          r.shadowMesh.visible = false;
+          t.active = false;
+          t.mesh.visible = false;
+          t.shadowMesh.visible = false;
+          for (let p = 0; p < 12; p++) {
+            emitCustomParticle(
+              daemons,
+              r.x, r.y, r.z,
+              (Math.random() - 0.5) * 18,
+              (Math.random() - 0.5) * 18,
+              (Math.random() - 0.5) * 18,
+              1.0, p % 2 === 0 ? 0.85 : 0.42, 0.16,
+              0.9 + Math.random() * 0.7,
+              0.45 + Math.random() * 0.25,
+              2.0,
+              4.0,
+              5,
+            );
+          }
+          this.killFeed.unshift({
+            id: this.killSeq++,
+            killerName: tOwner.profile.name,
+            killerColor: tOwner.profile.team === 'alpha' ? '#ff8c1a' : '#ff4554',
+            victimName: 'ROCKET',
+            victimColor: '#ffcc55',
+            weapon: 'INTERCEPT',
+            assetKind: 'intercept',
+            ttl: 5.0,
+          });
+          if (this.killFeed.length > 4) this.killFeed.pop();
+          if (tOwner.profile.id === 0) {
+            this.statusBanner = 'ENEMY ROCKET INTERCEPTED!';
+            this.statusBannerTimer = 2.4;
+          }
+          callbacks.onExplosion(r.x, r.y, r.z, 0.28, r.weapon);
+          hitRocket = true;
+          break;
+        }
+      }
+    }
+    if (hitRocket) return;
+
+    // Check tracer hit against enemy Power Station superstructures (must summon teammates to breach!)
+    if (t.ownerId >= 0) {
+      const tUnitOwner = this.units[t.ownerId];
+      if (tUnitOwner) {
+        let hitStation = false;
+        for (const st of this.stations) {
+          if (st.owner === 'neutral' || st.owner === tUnitOwner.profile.team) continue;
+          const dxs = t.x - st.x;
+          const dzs = t.z - st.z;
+          if (dxs * dxs + dzs * dzs <= (st.radius * 0.58) ** 2 && t.y >= st.y && t.y <= st.y + 18) {
+            this.damageStationSuperstructure(st, t.damage, t.ownerId, daemons, terrain, callbacks);
+            t.active = false;
+            t.mesh.visible = false;
+            t.shadowMesh.visible = false;
+            hitStation = true;
+            break;
+          }
+        }
+        if (hitStation) return;
+      }
+    }
+
+    // Check hit against buggies (including lethal driver & gunner headshots!)
+    for (const unit of this.units) {
+      if (!unit.alive || unit.profile.id === t.ownerId) continue;
+      if (t.ownerId <= -100) {
+        const stOwner = this.stations[-100 - t.ownerId];
+        if (stOwner && stOwner.owner === unit.profile.team) continue;
+      }
+      const owner = t.ownerId >= 0 ? this.units[t.ownerId] : undefined;
+      if (owner && owner.profile.team === unit.profile.team) continue; // no friendly fire!
+
+      // Check exact world-space driver & gunner helmet spheres first
+      const sinU = Math.sin(unit.vehicle.yaw);
+      const cosU = Math.cos(unit.vehicle.yaw);
+      const driverInside = unit.crew[0].state === 'inside';
+      const gunnerInside = unit.crew[1].state === 'inside';
+      const dHeadX = unit.vehicle.posX + 0.24 * cosU - 0.14 * sinU;
+      const dHeadY = unit.vehicle.posY + 0.87;
+      const dHeadZ = unit.vehicle.posZ - 0.24 * sinU - 0.14 * cosU;
+      const gHeadX = unit.vehicle.posX - 0.40 * sinU;
+      const gHeadY = unit.vehicle.posY + 2.02;
+      const gHeadZ = unit.vehicle.posZ - 0.40 * cosU;
+
+      const isDriverHeadshot =
+        driverInside &&
+        (t.x - dHeadX) ** 2 + (t.y - dHeadY) ** 2 + (t.z - dHeadZ) ** 2 < 0.36 * 0.36;
+      const isGunnerHeadshot =
+        gunnerInside &&
+        (t.x - gHeadX) ** 2 + (t.y - gHeadY) ** 2 + (t.z - gHeadZ) ** 2 < 0.36 * 0.36;
+
+      if (owner && (isDriverHeadshot || isGunnerHeadshot)) {
+        // Only a hand-aimed shot is an instant takedown; auto-aimed ones are a heavy critical hit
+        const isAimedShot = owner.profile.id === 0 && this.manualGunner;
+        if (owner.profile.id === 0) {
+          this.statusBanner = isAimedShot
+            ? isGunnerHeadshot ? 'HEADSHOT! GUNNER ELIMINATED' : 'HEADSHOT! DRIVER ELIMINATED'
+            : 'CRITICAL HEAD HIT';
+          this.statusBannerTimer = 2.8;
+        } else if (unit.profile.id === 0) {
+          this.statusBanner = isGunnerHeadshot ? 'GUNNER HEADSHOT!' : 'DRIVER HEADSHOT!';
+          this.statusBannerTimer = 2.8;
+        }
+        callbacks.onHitConfirm?.(t.ownerId === 0, true);
+        this.applyDamage(
+          unit,
+          isAimedShot ? unit.maxHp * 2.5 : t.damage * 4,
+          t.x, t.y, t.z,
+          t.ownerId,
+          isAimedShot ? 'HEADSHOT' : 'MG',
+          daemons,
+          callbacks,
+        );
+        t.active = false;
+        t.mesh.visible = false;
+        t.shadowMesh.visible = false;
+        break;
+      }
+
+      const dx = t.x - unit.vehicle.posX;
+      const dy = t.y - (unit.vehicle.posY + 0.55);
+      const dz = t.z - unit.vehicle.posZ;
+      if (dx * dx + dz * dz < 4.4 && Math.abs(dy) < 1.65) {
+        const hitStation = t.ownerId <= -100 ? this.stations[-100 - t.ownerId] : undefined;
+      const stationWeapon = hitStation ? getStationWeapon(hitStation.type) : null;
+      if (stationWeapon && stationWeapon.empSec > 0) {
+        unit.empSlowTimer = Math.max(unit.empSlowTimer, stationWeapon.empSec);
+        unit.lockProgress = Math.max(0, unit.lockProgress - 0.08);
+      }
+      if (stationWeapon && stationWeapon.tireSlowSec > 0) {
+        unit.tireSlowTimer = Math.max(unit.tireSlowTimer, stationWeapon.tireSlowSec);
+      }
+      callbacks.onHitConfirm?.(t.ownerId === 0, t.damage >= 18);
+        for (let sp = 0; sp < 4; sp++) {
+          emitCustomParticle(
+            daemons,
+            t.x, t.y, t.z,
+            (Math.random() - 0.5) * 16,
+            3 + Math.random() * 9,
+            (Math.random() - 0.5) * 16,
+            1.0,
+            0.78 + Math.random() * 0.2,
+            0.28,
+            0.38 + Math.random() * 0.25,
+            0.22,
+            1.8,
+            11.0,
+            5,
+          );
+        }
+        this.applyDamage(
+          unit,
+          t.damage,
+          t.x, t.y, t.z,
+          t.ownerId,
+          stationWeapon ? stationWeapon.label : 'MG',
+          daemons,
+          callbacks,
+        );
+        t.active = false;
+        t.mesh.visible = false;
+        t.shadowMesh.visible = false;
+        break;
+      }
+    }
   }
 
   public dispose(): void {

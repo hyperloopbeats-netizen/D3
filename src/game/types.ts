@@ -283,6 +283,7 @@ export type CombatAiMode =
   | 'power_up'
   | 'capture'
   | 'defend'
+  | 'siege'
   | 'fetch_flag'
   | 'return_flag'
   | 'escort'
@@ -873,6 +874,8 @@ export interface TelemetrySnapshot {
     damageTaken?: number;
     activeLocks?: number;
     kills?: number;
+    weaponLabel?: string;
+    overheated?: boolean;
   } | null;
   powerStationReport?: {
     name: string;
@@ -893,6 +896,9 @@ export interface TelemetrySnapshot {
     distM: number;
     threatLevel?: TurretThreatColor;
     decodedCooldownSec?: number;
+    weaponLabel?: string;
+    overheated?: boolean;
+    heatPct?: number;
   } | null;
   wheelMode?: WheelActionMode;
   decodingActive?: boolean;

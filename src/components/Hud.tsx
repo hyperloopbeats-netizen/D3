@@ -2711,6 +2711,10 @@ export function Hud({
                 <span>DMG {telemetry.targetStationSiege.damageDealt ?? 0}/{telemetry.targetStationSiege.damageTaken ?? 0}</span>
                 <span className="text-[#38f0ff]">K{telemetry.targetStationSiege.kills ?? 0}</span>
               </div>
+              <div className={`text-[7.5px] font-bold ${telemetry.targetStationSiege.overheated ? 'text-[#7ef9a9]' : 'text-white/75'}`}>
+                {telemetry.targetStationSiege.weaponLabel}
+                {telemetry.targetStationSiege.overheated ? ' · OVERHEATED, PUSH NOW' : ''}
+              </div>
             </div>
             {telemetry.targetStationSiege.shieldedSolo && (
               <button
@@ -2779,6 +2783,12 @@ export function Hud({
                 <span>HITS {rpt.hitsLanded}/{rpt.shotsFired}</span>
                 <span className="text-[#38f0ff]">K {rpt.kills}</span>
               </div>
+              <div className="flex items-center justify-between gap-2 text-[7px] text-white/75">
+                <span className="font-bold">{rpt.weaponLabel}</span>
+                <span className={rpt.overheated ? 'text-[#ff6b7a] font-bold' : ''}>
+                  {rpt.overheated ? 'OVERHEATED' : `HEAT ${rpt.heatPct ?? 0}%`}
+                </span>
+              </div>
               {rpt.lastTargetName && (
                 <div className="text-[7px] text-white/70 truncate">
                   TARGET: <span className="text-white font-bold uppercase">{rpt.lastTargetName}</span>
@@ -2788,13 +2798,13 @@ export function Hud({
           );
         })()}
 
-        {/* DESKTOP BOTTOM-RIGHT: Complementary Weapon Select Card + Action Strip (with proper LOCK 5x button) */}
+        {/* DESKTOP BOTTOM-RIGHT: Complementary Weapon Select Card + Action Strip (with proper LOCK 2x button) */}
         <div className="fixed bottom-4 right-4 hidden md:flex flex-col items-end gap-2 pointer-events-auto">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               tabIndex={-1}
-              aria-label="Full Stop Lock: freeze vehicle, raise shields, 5x weapon power [H]"
+              aria-label="Full Stop Lock: freeze vehicle, raise shields, 2x weapon power [H]"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onToggleFullStopLock?.();
@@ -2806,7 +2816,7 @@ export function Hud({
               }`}
             >
               <Shield className={`w-3.5 h-3.5 ${telemetry.fullStopLock ? 'text-cyan-200 drop-shadow-[0_0_6px_#22d3ee]' : 'text-amber-200'}`} />
-              {telemetry.fullStopLock ? 'LOCKED [H]' : 'LOCK 5× [H]'}
+              {telemetry.fullStopLock ? 'LOCKED [H]' : 'LOCK 2× [H]'}
             </button>
             <button
               type="button"
@@ -3044,10 +3054,10 @@ export function Hud({
             <span>Jump</span>
           </button>
 
-          {/* Row 2: LOCK 5× | PWR | SUP */}
+          {/* Row 2: LOCK 2× | PWR | SUP */}
           <button
             type="button"
-            aria-label="Full Stop Lock: freeze vehicle, raise shields, 5x weapon power [H]"
+            aria-label="Full Stop Lock: freeze vehicle, raise shields, 2x weapon power [H]"
             onClick={(e) => {
               e.currentTarget.blur();
               onToggleFullStopLock?.();
@@ -3059,7 +3069,7 @@ export function Hud({
             }`}
           >
             <Shield className={`w-2.5 h-2.5 shrink-0 ${telemetry.fullStopLock ? 'text-cyan-200' : 'text-amber-200'}`} />
-            <span>{telemetry.fullStopLock ? 'LOCKED' : 'LOCK 5×'}</span>
+            <span>{telemetry.fullStopLock ? 'LOCKED' : 'LOCK 2×'}</span>
           </button>
           <button
             type="button"

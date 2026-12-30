@@ -195,6 +195,8 @@ export class GraphicsGovernor {
   private slowAccum = 0;
   private fastAccum = 0;
   private cooldown = 1.2;
+  private upgradeHoldSec = 5;
+  private sinceUpgradeSec = Infinity;
   private readonly maxTier: number;
 
   constructor(isSoftwareGl: boolean) {
@@ -233,6 +235,14 @@ export class GraphicsGovernor {
     this.fastAccum = 0;
   }
 
+  /** Lowers the tier after a GPU reset without switching automatic scaling off. */
+  public dropToTier(tier: number): void {
+    this.tier = Math.min(this.tier, tier);
+    this.cooldown = 3.0;
+    this.slowAccum = 0;
+    this.fastAccum = 0;
+  }
+
   public setLayer(key: GraphicsLayerKey, enabled: boolean): void {
     this.layers[key] = enabled;
   }
@@ -258,10 +268,12 @@ export class GraphicsGovernor {
 
     const dt = Math.min(0.1, rawDtSec);
     this.cooldown = Math.max(0, this.cooldown - dt);
+    this.sinceUpgradeSec += dt;
 
     // Emergency instant step-down on severe stutter spikes (> 52ms)
     if (clampedMs > 52 && this.tier > 0 && this.cooldown <= 0.35) {
       this.tier = Math.max(0, this.tier - 1);
+      this.noteDowngrade();
       this.cooldown = 1.4;
       this.slowAccum = 0;
       this.fastAccum = 0;
@@ -274,15 +286,18 @@ export class GraphicsGovernor {
       if (this.slowAccum >= 0.7 && this.cooldown <= 0 && this.tier > 0) {
         this.tier = Math.max(0, this.tier - 1);
         this.slowAccum = 0;
+        this.noteDowngrade();
         this.cooldown = 1.5;
         return true;
       }
-    } else if (this.avgFrameMs < 14.5) {
+    } else if (this.avgFrameMs < 17.2) {
+      // 17.2 ms rather than something faster: a 60 Hz screen never reports under ~16.7 ms
       this.fastAccum += dt;
       this.slowAccum = 0;
-      if (this.fastAccum >= 5.0 && this.cooldown <= 0 && this.tier < this.maxTier) {
+      if (this.fastAccum >= this.upgradeHoldSec && this.cooldown <= 0 && this.tier < this.maxTier) {
         this.tier = Math.min(this.maxTier, this.tier + 1);
         this.fastAccum = 0;
+        this.sinceUpgradeSec = 0;
         this.cooldown = 5.0;
         return true;
       }
@@ -292,6 +307,12 @@ export class GraphicsGovernor {
     }
 
     return false;
+  }
+
+  /** If an upgrade didn't hold, wait longer before trying again so quality doesn't bounce. */
+  private noteDowngrade(): void {
+    if (this.sinceUpgradeSec < 12) this.upgradeHoldSec = Math.min(80, this.upgradeHoldSec * 2);
+    this.sinceUpgradeSec = Infinity;
   }
 
   public snapshot(activeDpr: number): GraphicsGovernorSnapshot {

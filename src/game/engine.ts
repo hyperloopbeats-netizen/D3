@@ -250,7 +250,7 @@ export class AimDuneEngine {
   private gfx: GraphicsGovernor;
   private superView = false;
   private superViewOrbit = 0;
-  // Full Stop Lock: locks vehicle in place, raises glowing energy shield & boosts weapons 5x
+  // Full Stop Lock: locks vehicle in place, raises glowing energy shield & boosts weapons 2x
   private fullStopLock = false;
   private fullStopShieldMesh: THREE.Mesh | null = null;
   private fullStopShieldGeo: THREE.IcosahedronGeometry | null = null;
@@ -396,7 +396,7 @@ export class AimDuneEngine {
     this.combat = new CombatSystem(this.scene, !this.isSoftwareGl);
     this.spawnSuperCar();
 
-    // Glowing translucent geodesic energy shield dome for Full Stop Lock (5x weapon power)
+    // Glowing translucent geodesic energy shield dome for Full Stop Lock (2x weapon power)
     this.fullStopShieldGeo = new THREE.IcosahedronGeometry(3.45, 1);
     this.fullStopShieldMat = new THREE.MeshBasicMaterial({
       color: 0x22d3ee,
@@ -1239,7 +1239,7 @@ export class AimDuneEngine {
       this.vehicle.velY = 0;
       this.vehicle.velZ = 0;
       this.vehicle.speedAbs = 0;
-      this.combat.setBanner('FULL STOP LOCK · SHIELDS RAISED · WEAPONS 5× [H]', 3.0);
+      this.combat.setBanner('FULL STOP LOCK · SHIELDS RAISED · WEAPONS 2× [H]', 3.0);
     } else {
       this.combat.setBanner('FULL STOP RELEASED · DRIVE FREE', 1.8);
     }
@@ -1457,7 +1457,7 @@ export class AimDuneEngine {
       this.contextLostTimer = null;
     }
     this.lastTime = performance.now();
-    this.gfx.setTier(Math.min(this.gfx.tier, 1));
+    this.gfx.dropToTier(1);
     this.applyGraphicsLayers();
     this.renderer.shadowMap.needsUpdate = true;
     this.envTimer = 0;
@@ -1822,7 +1822,7 @@ export class AimDuneEngine {
       const playerDriverOut = this.combat.isDriverOut(0);
       const playerRollingOver = (playerUnit?.rolloverRecoveryTimer ?? 0) > 0;
 
-      // Full Stop Lock holds vehicle dead still with raised shields & 5x weapon output
+      // Full Stop Lock holds vehicle dead still with raised shields & 2x weapon output
       const effectiveInput: InputState =
         !playerAlive || playerDriverOut || this.fullStopLock
           ? { gas: 0, brake: 1.0, left: 0, right: 0, handbrake: 1.0, jump: 0 }
@@ -2490,7 +2490,7 @@ export class AimDuneEngine {
           `SHIELD LV ${shieldLv}    REGEN LV ${regenLv}`,
           `SPEED BOOST: +${speedLv}%`,
           `LIVE PARTICLES: ${this.daemons.liveCount}`,
-          `LOCK 5x: ${this.fullStopLock ? 'ENGAGED' : 'READY [H]'}`,
+          `LOCK 2x: ${this.fullStopLock ? 'ENGAGED' : 'READY [H]'}`,
           `WORLD: ${curWorld.code} ${curWorld.name.toUpperCase()}`,
         ];
         ctx.font = 'bold 18px monospace';
