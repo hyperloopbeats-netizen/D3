@@ -15,9 +15,15 @@ import {
 import { getBattleSpawnPoints, sampleTerrain, type TerrainData } from './terrain';
 import {
   createTacticsState,
+  findRepairPad,
+  getPushRally,
+  getShieldPosition,
   getSiegePosition,
   isSquadReady,
+  pickFlagWingman,
+  planFlagDuties,
   planStationOrders,
+  resetPush,
   steerAroundStations,
   type TacticsState,
 } from './tactics';
@@ -259,13 +265,17 @@ export function assignTeamRoles(
           // Rotate runner role to next healthy bot so roles constantly interchange
           const pool = members.filter((m) => m !== currentRunner);
           const candidates = pool.length > 0 ? pool : members;
-          candidates.sort((a, b) => {
-            const ha = combatUnits?.[a.id]?.hp ?? 400;
-            const hb = combatUnits?.[b.id]?.hp ?? 400;
-            return hb - ha;
-          });
+          // Healthy and already close to the flag beats healthy but still at home
+          const runnerScore = (m: AiRivalState) => {
+            const u = combatUnits?.[m.id];
+            const hpFrac = u ? u.hp / Math.max(1, u.maxHp) : 1;
+            const dist = enemyFlag ? Math.hypot(enemyFlag.padX - m.vehicle.posX, enemyFlag.padZ - m.vehicle.posZ) : 0;
+            return hpFrac * 900 - dist;
+          };
+          candidates.sort((a, b) => runnerScore(b) - runnerScore(a));
           runnerBot = candidates[0];
-          runnerBot.roleTimer = 14 + Math.random() * 8;
+          // Crossing the map takes about 35 s, so the job has to last longer than one trip
+          runnerBot.roleTimer = 60 + Math.random() * 15;
           runnerBot.routeSide = Math.random() < 0.5 ? -1 : 1;
           runnerBot.strategy = Math.random() < 0.5 ? 'long_route' : 'charge';
         }
@@ -374,7 +384,24 @@ export function stepAiRivals(
     tactics = createTacticsState();
     tacticsByRoster.set(rivals, tactics);
   }
-  const stationOrders = planStationOrders(tactics, rivals, combatUnits, stations, ctf, escortSet, dt);
+  const { shields, interceptors } = planFlagDuties(rivals, combatUnits, ctf, escortSet);
+  const busyIds = new Set([...escortSet, ...shields.keys(), ...interceptors]);
+  const wingmen = new Set<number>();
+  for (const team of ['alpha', 'bravo'] as const) {
+    const flag = team === 'alpha' ? ctf?.bravoFieldFlag : ctf?.alphaFieldFlag;
+    const runner = rivals.find((r) => r.team === team && r.role === 'runner' && combatUnits?.[r.id]?.alive);
+    if (!flag || flag.state === 'carried' || !runner) {
+      resetPush(tactics, team);
+      continue;
+    }
+    if (Math.hypot(flag.padX - runner.vehicle.posX, flag.padZ - runner.vehicle.posZ) > 520) continue;
+    const wingman = pickFlagWingman(runner, rivals, combatUnits, busyIds);
+    if (wingman !== null) {
+      wingmen.add(wingman);
+      busyIds.add(wingman);
+    }
+  }
+  const stationOrders = planStationOrders(tactics, rivals, combatUnits, stations, ctf, busyIds, dt);
 
   for (let i = 0; i < rivals.length; i++) {
     const r = rivals[i];
@@ -498,6 +525,7 @@ export function stepAiRivals(
       return [flankLaneX, inLane ? destZ : v.posZ + alongLane * 0.4];
     };
 
+    let holdSpeed: number | null = null;
     let forcedStopHold = false;
     let forcedAimYaw: number | null = null;
     const isCalledEscort =
@@ -582,7 +610,12 @@ export function stepAiRivals(
       }
     } else if (isCarrier && myBase) {
       // Sprint home — take a safe wide flank route when damaged or facing multiple pursuers!
-      if ((hpFrac < 0.65 || nearbyEnemyCount >= 2) && Math.hypot(myBase.flagX - v.posX, myBase.flagZ - v.posZ) > 120) {
+      const repairPad = hpFrac < 0.5 ? findRepairPad(r.team, v.posX, v.posZ, 190, stations) : null;
+      if (repairPad?.ready) {
+        r.aiMode = 'return_flag';
+        aimX = repairPad.x;
+        aimZ = repairPad.z;
+      } else if ((hpFrac < 0.65 || nearbyEnemyCount >= 2) && Math.hypot(myBase.flagX - v.posX, myBase.flagZ - v.posZ) > 120) {
         r.aiMode = 'long_route';
         const [rx, rz] = pickLongRoutePoint(myBase.flagX, myBase.flagZ);
         aimX = rx;
@@ -595,7 +628,15 @@ export function stepAiRivals(
       }
       desiredSpeed = r.targetSpeed * 1.28;
       wantsPower = true;
-    } else if (enemyHasFlag && defendFlag && defendFlag.carrierId !== null && (r.role !== 'runner' || Math.hypot(defendFlag.x - v.posX, defendFlag.z - v.posZ) < 150)) {
+    } else if (shields.has(r.id) && attackFlag && attackFlag.carrierId !== null && combatUnits?.[attackFlag.carrierId]) {
+      // Keep between our flag carrier and the nearest pursuer
+      r.aiMode = 'escort';
+      const pos = getShieldPosition(combatUnits[attackFlag.carrierId], r.team, combatUnits, shields.get(r.id) ?? 0);
+      aimX = pos.x;
+      aimZ = pos.z;
+      desiredSpeed = r.targetSpeed * 1.34;
+      wantsPower = !!targetUnit;
+    } else if (enemyHasFlag && defendFlag && defendFlag.carrierId !== null && interceptors.has(r.id)) {
       // Intercept enemy flag carrier!
       const carrierUnit = combatUnits?.[defendFlag.carrierId];
       r.aiMode = 'intercept';
@@ -607,7 +648,16 @@ export function stepAiRivals(
       // Dedicated runner always pushes for the enemy flag (uses long_route when damaged/outnumbered)
       const destX = attackFlag.state === 'home' ? attackFlag.padX : attackFlag.x;
       const destZ = attackFlag.state === 'home' ? attackFlag.padZ : attackFlag.z;
-      if ((hpFrac < 0.62 || r.strategy === 'long_route') && Math.hypot(destX - v.posX, destZ - v.posZ) > 130) {
+      const rallyPad = attackFlag.state === 'home'
+        ? getPushRally(tactics, r, rivals, combatUnits, stations, destX, destZ, dt)
+        : null;
+      const distPad = rallyPad ? Math.hypot(rallyPad.x - v.posX, rallyPad.z - v.posZ) : Infinity;
+      if (rallyPad && distPad < 260) {
+        r.aiMode = 'fetch_flag';
+        aimX = rallyPad.x;
+        aimZ = rallyPad.z;
+        holdSpeed = distPad < rallyPad.radius * 0.7 ? 2 : null;
+      } else if ((hpFrac < 0.62 || r.strategy === 'long_route') && Math.hypot(destX - v.posX, destZ - v.posZ) > 130) {
         r.aiMode = 'long_route';
         const [rx, rz] = pickLongRoutePoint(destX, destZ);
         aimX = rx;
@@ -617,14 +667,14 @@ export function stepAiRivals(
         aimX = destX;
         aimZ = destZ;
       }
-      desiredSpeed = r.targetSpeed * 1.24;
+      desiredSpeed = holdSpeed ?? r.targetSpeed * 1.24;
       wantsPower = !!targetUnit;
-    } else if (r.role === 'cover') {
+    } else if (r.role === 'cover' || wingmen.has(r.id)) {
       // Dedicated cover escorts the team's runner and clears nearby attackers!
       const runnerPos = runnerByTeam[r.team];
       if (runnerPos) {
         r.aiMode = 'escort';
-        const sideOffset = (r.id % 2 === 0 ? 1 : -1) * 14;
+        const sideOffset = (wingmen.has(r.id) ? 1 : -1) * 14;
         const backOffset = r.team === 'alpha' ? -12 : 12;
         aimX = runnerPos.x + sideOffset + runnerPos.vx * 0.25;
         aimZ = runnerPos.z + backOffset + runnerPos.vz * 0.25;

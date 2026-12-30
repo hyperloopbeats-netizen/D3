@@ -768,14 +768,15 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
     { name: 'Armory Bravo', type: 'upgrade', x: -flankX * 0.58, z: flankZ * 0.96 },
     { name: 'Armory East', type: 'upgrade', x: flankX * 0.88, z: -flankZ * 0.54 },
     { name: 'Armory West', type: 'upgrade', x: -flankX * 0.88, z: flankZ * 0.54 },
-    // 14 Classic Power Stations (spread cleanly with wide drive lanes)
+    // 14 Classic Power Stations (spread cleanly with wide drive lanes). Opposite positions, (x, z)
+    // and (-x, -z), hold stations of similar strength: uneven halves decide matches on their own.
     { name: 'Proximity Bay', type: 'power_proximity', x: -flankX * 0.54, z: -flankZ * 0.24 },
-    { name: 'Rocket Foundry', type: 'power_rocket', x: flankX * 0.54, z: flankZ * 0.24 },
+    { name: 'Rocket Foundry', type: 'power_rocket', x: flankX * 0.68, z: flankZ * 0.66 },
     { name: 'Turbo Crest', type: 'power_speed', x: 0, z: 0, fixedY: 11.2 },
     { name: 'Gunworks', type: 'power_guns', x: -flankX * 0.34, z: -flankZ * 0.66 },
-    { name: 'Wheelworks', type: 'power_wheels', x: flankX * 0.34, z: flankZ * 0.66 },
-    { name: 'Salvo Array', type: 'power_multishot', x: flankX * 0.36, z: -flankZ * 0.66 },
-    { name: 'Jump Thrusters', type: 'power_jump', x: -flankX * 0.36, z: flankZ * 0.66 },
+    { name: 'Wheelworks', type: 'power_wheels', x: -flankX * 0.26, z: flankZ * 0.38 },
+    { name: 'Salvo Array', type: 'power_multishot', x: -flankX * 0.36, z: flankZ * 0.66 },
+    { name: 'Jump Thrusters', type: 'power_jump', x: flankX * 0.36, z: -flankZ * 0.66 },
     { name: 'Shield Array', type: 'power_shield', x: -flankX * 0.82, z: -flankZ * 0.08 },
     { name: 'Overclock Bay', type: 'power_reload', x: flankX * 0.82, z: flankZ * 0.08 },
     { name: 'Magnet Core', type: 'power_magnet', x: -flankX * 0.22, z: -flankZ * 0.38 },
@@ -785,14 +786,14 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
     { name: 'Blast Core', type: 'power_blast', x: flankX * 0.44, z: -flankZ * 0.16 },
     // Extra duplicate stations for the 4x larger 16v16 battlefield
     { name: 'Turbo North', type: 'power_speed', x: flankX * 0.26, z: -flankZ * 0.38 },
-    { name: 'Gunworks South', type: 'power_guns', x: -flankX * 0.26, z: flankZ * 0.38 },
-    { name: 'Shield Bastion', type: 'power_shield', x: flankX * 0.68, z: flankZ * 0.66 },
+    { name: 'Gunworks South', type: 'power_guns', x: flankX * 0.34, z: flankZ * 0.66 },
+    { name: 'Shield Bastion', type: 'power_shield', x: flankX * 0.54, z: flankZ * 0.24 },
     { name: 'Rocket Ridge', type: 'power_rocket', x: -flankX * 0.68, z: -flankZ * 0.66 },
     // 4 NEW SUPER UPGRADE STATIONS (high-value outer-mid landmarks!)
-    { name: 'Titan Core', type: 'power_super_titan', x: -flankX * 0.48, z: 0 },
-    { name: 'Hyper Drive', type: 'power_super_hyper', x: flankX * 0.48, z: 0 },
-    { name: 'Rail Cannon', type: 'power_super_rail', x: 0, z: -flankZ * 0.56 },
-    { name: 'Nova Reactor', type: 'power_super_nova', x: 0, z: flankZ * 0.56 },
+    { name: 'Titan Core', type: 'power_super_titan', x: 0, z: flankZ * 0.56 },
+    { name: 'Hyper Drive', type: 'power_super_hyper', x: 0, z: -flankZ * 0.56 },
+    { name: 'Rail Cannon', type: 'power_super_rail', x: -flankX * 0.48, z: 0 },
+    { name: 'Nova Reactor', type: 'power_super_nova', x: flankX * 0.48, z: 0 },
   ];
   const stationPads: StationPadSpec[] = [];
   const padFlatR = 17.5 * stationScale;
