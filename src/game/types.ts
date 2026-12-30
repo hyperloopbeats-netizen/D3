@@ -272,6 +272,7 @@ export type TeamRole = 'runner' | 'cover' | 'roam';
 export type SupportOrder = 'free' | 'cover' | 'attack' | 'circle';
 
 export type CombatAiMode =
+  | 'cruise'
   | 'hunt'
   | 'strafe'
   | 'flank'
@@ -291,7 +292,11 @@ export type CombatAiMode =
   | 'wait_crew'
   | 'cover_pos'
   | 'attack_pos'
-  | 'circle_lock';
+  | 'circle_lock'
+  | 'lockdown'
+  | 'decode'
+  | 'guard'
+  | 'garage';
 
 export type CarPartKey =
   | 'frontBumper'
@@ -569,6 +574,12 @@ export interface HealingGarageInfo {
   ramp2EndZ?: number;
   ramp2Width?: number;
   ramp2StartY?: number;
+  // South ramp (Fame side) running along Z from the ground up to the deck's south edge
+  rampSouthStartZ?: number;
+  rampSouthEndZ?: number;
+  rampSouthStartY?: number;
+  /** Individual parking spots that upgrade a parked buggy's skills */
+  parkingSpots?: Array<{ x: number; z: number; yaw: number }>;
 }
 
 export interface ScoreboardEntry {
@@ -804,6 +815,26 @@ export interface TelemetrySnapshot {
   gunnerLeadReady: boolean;
   gunnerTargets: GunnerTargetMarker[];
   scoreboard: ScoreboardEntry[];
+  /** Central garage parking-spot upgrades for the player */
+  /** Free drive: no weapons, turrets, stations or flags */
+  driveMode?: boolean;
+  garage?: {
+    inSafeZone: boolean;
+    onDeck: boolean;
+    spot: number | null;
+    progressPct: number;
+    levelsThisVisit: number;
+    maxPerVisit: number;
+    cooldownSec: number;
+    pick: StationType | 'auto';
+    nextSkill: StationType | null;
+    spotsFree: number;
+    spotsTotal: number;
+  };
+  /** Battle momentum and teammate lockdown (see battleMath.ts) */
+  battle?: BattleTelemetry;
+  /** Full stats of the power station under the gunner sight, if any */
+  gunnerStation?: GunnerStationStats | null;
   // Super Maps (20 Worlds), Elevated Healing Garage, Thermal/Slipstream & Relay/Rehab telemetry
   currentWorldId?: number;
   currentWorldCode?: string;
@@ -928,6 +959,7 @@ export interface TelemetrySnapshot {
 }
 
 export interface TerrainStats {
+  landscape?: string;
   seed: number;
   erosionDroplets: number;
   minHeight: number;
@@ -936,4 +968,57 @@ export interface TerrainStats {
   roadLength: number;
   peakX: number;
   peakZ: number;
+}
+
+export interface BattleTelemetry {
+  alphaMomentum: number;
+  bravoMomentum: number;
+  playerPower: number;
+  groupAllies: number;
+  groupEnemies: number;
+  allyPower: number;
+  enemyPower: number;
+  attackMult: number;
+  lockdownCooldown: number;
+  lockdownCooldownMax: number;
+  lockdownActive: number;
+  lockdownCombo: number;
+  teamSize: number;
+  postures: Record<TeamId, string>;
+}
+
+export interface GunnerStationStats {
+  id: number;
+  name: string;
+  type: StationType;
+  owner: TeamId | 'neutral';
+  rangeM: number;
+  structureHp: number;
+  maxStructureHp: number;
+  turretLevel: number;
+  turretCount: number;
+  weaponName: string;
+  weaponRangeM: number;
+  damagePerShot: number;
+  shotsPerVolley: number;
+  heatPct: number;
+  overheated: boolean;
+  threat: TurretThreatColor;
+  shotsFired: number;
+  hitsLanded: number;
+  accuracyPct: number;
+  damageDealt: number;
+  damageTaken: number;
+  kills: number;
+  activeLocks: number;
+  lastTarget: string | null;
+  captureProgress: number;
+  contested: boolean;
+  siegeAllies: number;
+  decodeDisabledSec: number;
+  cooldownPct: number;
+  shieldedSolo: boolean;
+  bonusSummary: string;
+  screenX: number;
+  screenY: number;
 }

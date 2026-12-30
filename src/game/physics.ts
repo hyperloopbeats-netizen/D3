@@ -311,12 +311,44 @@ export function createVehicleState(terrain: TerrainData): VehicleState {
   };
 }
 
+/**
+ * Optional raised platforms (the central garage deck and ramps). The sampler is asked with the
+ * height of the vehicle being stepped, so a buggy under the deck still drives on the ground.
+ */
+export type PlatformSampler = (
+  x: number,
+  z: number,
+  refY: number,
+) => { height: number; nx: number; ny: number; nz: number } | null;
+let platformSampler: PlatformSampler | null = null;
+let platformRefY = -1e9;
+
+export function setPlatformSampler(fn: PlatformSampler | null): void {
+  platformSampler = fn;
+}
+
 export function sampleGroundWithRocks(
   terrain: TerrainData,
   x: number,
   z: number,
 ): TerrainSample & { rockScale: number } {
   const t = sampleTerrain(terrain, x, z);
+  if (platformSampler) {
+    const p = platformSampler(x, z, platformRefY);
+    if (p && p.height > t.height) {
+      return {
+        height: p.height,
+        normalX: p.nx,
+        normalY: p.ny,
+        normalZ: p.nz,
+        slope: Math.hypot(p.nx, p.nz) / Math.max(0.05, p.ny),
+        surface: 'road',
+        wetness: 0,
+        waterDepth: 0,
+        rockScale: 0,
+      };
+    }
+  }
   const rock = sampleRockSurface(terrain, x, z);
   if (rock && rock.hit && rock.topY > t.height) {
     return {
@@ -394,6 +426,7 @@ export function stepVehiclePhysics(
   dt: number,
 ): void {
   const safeDt = Math.min(0.05, Math.max(0.0001, dt));
+  platformRefY = state.posY;
   state.elapsed += safeDt;
   state.landingImpact = Math.max(0, state.landingImpact - safeDt * 3.5);
   state.shiftFlash = Math.max(0, state.shiftFlash - safeDt * 4.0);

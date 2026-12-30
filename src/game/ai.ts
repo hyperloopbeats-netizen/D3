@@ -3,6 +3,9 @@ import {
   FLAG_CAPTURE_POINTS,
   KILL_POINTS,
   computeEffectiveAimAccuracy,
+  configureRoster,
+  getRosterTeamSize,
+  getSpawnSlotForUnit,
   type CombatProfile,
   type CombatUnit,
 } from './combat';
@@ -13,13 +16,17 @@ import {
   type VehicleState,
 } from './physics';
 import { getBattleSpawnPoints, sampleTerrain, type TerrainData } from './terrain';
+import { getGarageRampPoints } from './garageZone';
 import {
   createTacticsState,
   getSiegePosition,
   isSquadReady,
   planStationOrders,
+  getTeamPosture,
   steerAroundStations,
+  type MatchSituation,
   type TacticsState,
+  type TeamPosture,
 } from './tactics';
 import type {
   AiRivalSnapshot,
@@ -32,6 +39,7 @@ import type {
   TeamId,
   TeamRole,
   WeatherState,
+  HealingGarageInfo,
 } from './types';
 
 export type AiStrategy = 'charge' | 'attack' | 'long_route' | 'direct';
@@ -73,6 +81,10 @@ export interface AiRivalState {
   routeSide: number;
   flankDir: number;
   flankTimer: number;
+  /** Bot has decided to visit the central garage (repairs and parking-spot upgrades) */
+  garageIntent?: boolean;
+  garageSpot?: number | null;
+  garageIntentTimer?: number;
 }
 
 // 6v6 roster: Alpha teammates (ids 1..5) + Bravo opponents (ids 6..11)
@@ -140,11 +152,23 @@ function wrapAngle(a: number): number {
   return r;
 }
 
-export function createAiRivals(terrain: TerrainData): AiRivalState[] {
+/** Largest team size the roster supports (the original 6v6 battle). */
+export const MAX_TEAM_SIZE = 6;
+
+export function createAiRivals(
+  terrain: TerrainData,
+  teamSize: number = MAX_TEAM_SIZE,
+  bravoSize: number = teamSize,
+): AiRivalState[] {
   const spawns = getBattleSpawnPoints(terrain);
-  return RIVAL_SPECS.map((spec, idx) => {
+  configureRoster(teamSize, bravoSize);
+  const n = getRosterTeamSize();
+  const nb = Math.max(0, Math.min(MAX_TEAM_SIZE, Math.round(bravoSize)));
+  // Allies use the first n-1 ally specs, enemies the first nb enemy specs (RIVAL_SPECS: 5 allies then 6 enemies)
+  const specs = [...RIVAL_SPECS.slice(0, n - 1), ...RIVAL_SPECS.slice(5, 5 + nb)];
+  return specs.map((spec, idx) => {
     const profile = COMBAT_PROFILES[idx + 1];
-    const spawn = spawns[idx + 1] ?? { x: (idx - 1) * 45, z: 50, yaw: Math.PI };
+    const spawn = spawns[getSpawnSlotForUnit(profile.id)] ?? { x: (idx - 1) * 45, z: 50, yaw: Math.PI };
     const vehicle = createVehicleState(terrain);
     const s = sampleTerrain(terrain, spawn.x, spawn.z);
     vehicle.posX = spawn.x;
@@ -187,7 +211,7 @@ export function placeVehicleAtSpawn(
   spawnIndex: number,
 ): void {
   const spawns = getBattleSpawnPoints(terrain);
-  const sp = spawns[spawnIndex % spawns.length];
+  const sp = spawns[getSpawnSlotForUnit(spawnIndex) % spawns.length];
   const s = sampleTerrain(terrain, sp.x, sp.z);
   vehicle.posX = sp.x;
   vehicle.posZ = sp.z;
@@ -323,8 +347,114 @@ export function assignTeamRoles(
   }
 }
 
+let aiGarage: HealingGarageInfo | null = null;
+
+/** The central garage the bots may visit (set by the engine whenever the world is built). */
+let aiDriveMode = false;
+/** Free-drive mode: bots ignore flags, stations and the garage and drive with the player. */
+export function setAiDriveMode(on: boolean): void {
+  aiDriveMode = on;
+}
+
+export function setAiGarage(g: HealingGarageInfo | null): void {
+  aiGarage = g;
+}
+
+/**
+ * Decides whether a bot is on a garage visit and where it should drive next. Bots go when
+ * badly hurt, or now and then for upgrades while their garage cooldown is over and a parking
+ * spot is free. They leave once the visit's levels are done and they are repaired.
+ */
+function planGarageVisit(
+  r: AiRivalState,
+  unit: CombatUnit,
+  g: HealingGarageInfo,
+  units: CombatUnit[] | undefined,
+  rivals: AiRivalState[],
+  hpFrac: number,
+  dt: number,
+): { x: number; z: number; speed: number; stop: boolean; yaw: number } | null {
+  const spots = g.parkingSpots ?? [];
+  if (spots.length === 0) return null;
+  const v = r.vehicle;
+  const ramp = getGarageRampPoints(g, r.team);
+  const onDeck = unit.inSafeZone && Math.abs(v.posY - g.deckY) < 4;
+  const onRamp = unit.inSafeZone && !onDeck;
+
+  r.garageIntentTimer = (r.garageIntentTimer ?? 8 + r.id * 3) - dt;
+  if (!r.garageIntent) {
+    const distFoot = Math.hypot(ramp.footX - v.posX, ramp.footZ - v.posZ);
+    const hurt = hpFrac < 0.4 && distFoot < 320;
+    let upgrade = false;
+    // At most two teammates on a garage visit at once (three if someone is badly hurt)
+    const visiting = rivals.filter((o) => o !== r && o.team === r.team && o.garageIntent).length;
+    if (r.garageIntentTimer <= 0) {
+      r.garageIntentTimer = 22 + Math.random() * 16;
+      upgrade = unit.garageCooldown <= 0 && r.role === 'roam' && distFoot < 360 && visiting < 2 && Math.random() < 0.25;
+    }
+    if ((hurt && visiting < 3) || upgrade) {
+      r.garageIntent = true;
+      r.garageSpot = null;
+    }
+  }
+  if (r.garageIntent) {
+    // Pick or keep a free spot no other bot is heading for
+    const holders = units ? spots.map((_, i) => units.find((u) => u.alive && u.garageSpot === i && u !== unit)) : [];
+    const claimed = new Set(rivals.filter((o) => o !== r && o.garageIntent).map((o) => o.garageSpot));
+    if (r.garageSpot == null || holders[r.garageSpot] || claimed.has(r.garageSpot)) {
+      r.garageSpot = null;
+      let best = Infinity;
+      spots.forEach((sp, i) => {
+        if (holders[i] || claimed.has(i)) return;
+        const d = Math.hypot(sp.x - ramp.footX, sp.z - ramp.topZ);
+        if (d < best) {
+          best = d;
+          r.garageSpot = i;
+        }
+      });
+    }
+    const done =
+      (unit.garageLevelsThisVisit >= 3 || (unit.garageCooldown > 0 && unit.garageSpot === null)) && hpFrac > 0.9;
+    if (r.garageSpot == null || done) {
+      r.garageIntent = false;
+      r.garageSpot = null;
+    }
+  }
+
+  if (r.garageIntent && r.garageSpot != null) {
+    const sp = spots[r.garageSpot];
+    if (onDeck) {
+      const d = Math.hypot(sp.x - v.posX, sp.z - v.posZ);
+      if (d < 2.4) return { x: sp.x, z: sp.z, speed: 0, stop: true, yaw: sp.yaw };
+      return { x: sp.x, z: sp.z, speed: Math.min(9, 2 + d * 0.5), stop: false, yaw: 0 };
+    }
+    if (onRamp) return { x: ramp.footX, z: ramp.topZ, speed: 13, stop: false, yaw: 0 };
+    const dFoot = Math.hypot(ramp.footX - v.posX, ramp.footZ - v.posZ);
+    if (dFoot < 10) return { x: ramp.footX, z: ramp.topZ, speed: 12, stop: false, yaw: 0 };
+    return { x: ramp.footX, z: ramp.footZ, speed: r.targetSpeed * (dFoot < 40 ? 0.6 : 1.1), stop: false, yaw: 0 };
+  }
+  // Visit over: line up in front of our ramp on the deck, then drive straight down it
+  if (onDeck) {
+    const dz = ramp.topZ - ramp.footZ > 0 ? 10 : -10; // deck side of the ramp top
+    const lineX = ramp.footX;
+    const lineZ = ramp.topZ + dz;
+    const offLine = Math.abs(v.posX - lineX) > 3.5;
+    const nearTop = Math.hypot(v.posX - lineX, v.posZ - lineZ) < 6 || (!offLine && Math.abs(v.posZ - ramp.topZ) < 14);
+    if (!nearTop) return { x: lineX, z: lineZ, speed: 8, stop: false, yaw: 0 };
+    return { x: ramp.footX, z: ramp.footZ, speed: 10, stop: false, yaw: 0 };
+  }
+  if (onRamp) return { x: ramp.footX, z: ramp.footZ, speed: 12, stop: false, yaw: 0 };
+  return null;
+}
+
 // Plans belong to a match, so a new roster array starts with a fresh plan
 const tacticsByRoster = new WeakMap<AiRivalState[], TacticsState>();
+
+/** Current posture of each team's director, for the HUD. */
+export function getTeamPostures(rivals: AiRivalState[]): Record<TeamId, TeamPosture> {
+  const t = tacticsByRoster.get(rivals);
+  return { alpha: getTeamPosture(t, 'alpha'), bravo: getTeamPosture(t, 'bravo') };
+}
 
 export function stepAiRivals(
   rivals: AiRivalState[],
@@ -335,6 +465,7 @@ export function stepAiRivals(
   stations?: StationSnapshot[],
   ctf?: CtfSnapshot,
   support?: SupportDirective,
+  match?: MatchSituation,
 ): void {
   const arenaLimit = Math.min(terrain.playableRadius * 0.88, terrain.halfSize * 0.82);
 
@@ -374,7 +505,7 @@ export function stepAiRivals(
     tactics = createTacticsState();
     tacticsByRoster.set(rivals, tactics);
   }
-  const stationOrders = planStationOrders(tactics, rivals, combatUnits, stations, ctf, escortSet, dt);
+  const stationOrders = planStationOrders(tactics, rivals, combatUnits, stations, ctf, escortSet, dt, match);
 
   for (let i = 0; i < rivals.length; i++) {
     const r = rivals[i];
@@ -410,6 +541,20 @@ export function stepAiRivals(
         terrain,
         weather,
         { gas: 0, brake: 0.65, left: 0, right: 0, handbrake: 0.5 },
+        dt,
+      );
+      continue;
+    }
+
+    // Teammate lockdown: brace in place, turret keeps firing at 3x power
+    if (unit && unit.lockdownTimer > 0 && !v.inverted) {
+      r.aiMode = 'lockdown';
+      r.braking = true;
+      stepVehiclePhysics(
+        v,
+        terrain,
+        weather,
+        { gas: 0, brake: 0.9, left: 0, right: 0, handbrake: 0.85 },
         dt,
       );
       continue;
@@ -500,10 +645,37 @@ export function stepAiRivals(
 
     let forcedStopHold = false;
     let forcedAimYaw: number | null = null;
+    const garageNav = !aiDriveMode && !isCarrier && unit && aiGarage ? planGarageVisit(r, unit, aiGarage, combatUnits, rivals, hpFrac, dt) : null;
     const isCalledEscort =
       Boolean(support) && r.team === 'alpha' && escortSet.has(r.id) && !isCarrier;
 
-    if (isCalledEscort && support) {
+    if (aiDriveMode && support) {
+      // Free drive: ride in a loose convoy with the player; wander nearby when they stop
+      r.aiMode = 'cruise';
+      const slotIdx = i % 3;
+      const sideOff = slotIdx === 0 ? -11 : slotIdx === 1 ? 11 : 0;
+      const backOff = slotIdx === 2 ? 24 : 15;
+      const py = support.playerYaw;
+      const fx = Math.sin(py);
+      const fz = Math.cos(py);
+      const slotX = support.playerX - fx * backOff + fz * sideOff;
+      const slotZ = support.playerZ - fz * backOff - fx * sideOff;
+      const toPlayer = Math.hypot(support.playerX - v.posX, support.playerZ - v.posZ);
+      const pSpeed = support.playerSpeed ?? 0;
+      if (pSpeed > 3 || toPlayer > 70) {
+        // Lead a little ahead of the slot so we don't trail behind the player's line
+        aimX = slotX + fx * Math.min(18, pSpeed * 0.9);
+        aimZ = slotZ + fz * Math.min(18, pSpeed * 0.9);
+        const slotDist = Math.hypot(slotX - v.posX, slotZ - v.posZ);
+        desiredSpeed = Math.max(6, Math.min(r.targetSpeed * 1.35, pSpeed + slotDist * 0.35));
+      } else {
+        // Player is parked: take a slow lap around them
+        const ang = r.flankDir * 0.35 * (performance.now() / 1000) + (i * Math.PI * 2) / 3;
+        aimX = support.playerX + Math.sin(ang) * 32;
+        aimZ = support.playerZ + Math.cos(ang) * 32;
+        desiredSpeed = 9;
+      }
+    } else if (isCalledEscort && support) {
       const slot = alphaSlotMap.get(r.id) ?? { idx: 0, count: 1 };
       if (support.order === 'circle') {
         // Tight circular locked formation around the player — max aim & defense systems activated
@@ -603,6 +775,19 @@ export function stepAiRivals(
       aimZ = carrierUnit ? carrierUnit.vehicle.posZ + carrierUnit.vehicle.velZ * 0.5 : defendFlag.z;
       desiredSpeed = r.targetSpeed * 1.28;
       wantsPower = true;
+    } else if (garageNav) {
+      // Garage visit: drive to our ramp foot, up the ramp, then into a free parking spot.
+      // Nobody can shoot in there, so bots use it to repair and pick up skill levels.
+      r.aiMode = 'garage';
+      aimX = garageNav.x;
+      aimZ = garageNav.z;
+      desiredSpeed = garageNav.speed;
+      if (garageNav.stop) {
+        forcedStopHold = true;
+        forcedAimYaw = garageNav.yaw;
+        desiredSpeed = 0;
+      }
+      wantsPower = false;
     } else if (r.role === 'runner' && attackFlag) {
       // Dedicated runner always pushes for the enemy flag (uses long_route when damaged/outnumbered)
       const destX = attackFlag.state === 'home' ? attackFlag.padX : attackFlag.x;
@@ -657,6 +842,56 @@ export function stepAiRivals(
       aimZ = threat ? (orderStation.z + threat.vehicle.posZ) / 2 : orderStation.z;
       desiredSpeed = r.targetSpeed * 1.15;
       wantsPower = Boolean(threat);
+    } else if ((order?.kind === 'capture' || order?.kind === 'decode') && orderStation) {
+      // Drive onto the pad and hold there: one bot captures a neutral pad, two bots decode an
+      // enemy station's guns. A decode pair waits just outside gun range until both are close.
+      const isDecode = order.kind === 'decode';
+      r.aiMode = isDecode ? 'decode' : 'capture';
+      const distSt = Math.hypot(orderStation.x - v.posX, orderStation.z - v.posZ);
+      const partner = isDecode
+        ? rivals.find((o) => o !== r && stationOrders.get(o.id)?.kind === 'decode' && stationOrders.get(o.id)?.stationId === orderStation.id)
+        : undefined;
+      const partnerDist = partner
+        ? Math.hypot(orderStation.x - partner.vehicle.posX, orderStation.z - partner.vehicle.posZ)
+        : 0;
+      const armed = (orderStation.turretLevel ?? 0) > 0 && (orderStation.decodedCooldownSec ?? 0) <= 0;
+      const wait = isDecode && armed && partner && partnerDist > distSt + 40 && distSt < 150;
+      const ring = orderStation.radius * 0.45;
+      const ang = (order.slot / Math.max(1, order.squadSize)) * Math.PI * 2 + v.elapsed * 0.25;
+      aimX = wait ? v.posX : orderStation.x + Math.sin(ang) * ring;
+      aimZ = wait ? v.posZ : orderStation.z + Math.cos(ang) * ring;
+      desiredSpeed = wait ? 0 : distSt < orderStation.radius * 0.8 ? 2.2 : r.targetSpeed * 1.16;
+      const tu: CombatUnit | null = targetUnit;
+      wantsPower = tu !== null && Math.hypot(tu.vehicle.posX - v.posX, tu.vehicle.posZ - v.posZ) < 90;
+    } else if (order?.kind === 'guard_flag' && defendFlag) {
+      // Orbit the home flag hill and meet anyone who comes for it
+      r.aiMode = 'guard';
+      const threat =
+        targetUnit &&
+        Math.hypot(targetUnit.vehicle.posX - defendFlag.padX, targetUnit.vehicle.posZ - defendFlag.padZ) < 120
+          ? targetUnit
+          : null;
+      if (threat) {
+        aimX = threat.vehicle.posX + threat.vehicle.velX * 0.4;
+        aimZ = threat.vehicle.posZ + threat.vehicle.velZ * 0.4;
+        desiredSpeed = r.targetSpeed * 1.2;
+      } else {
+        const ang = v.elapsed * 0.18 + order.slot * Math.PI;
+        aimX = defendFlag.padX + Math.sin(ang) * 26;
+        aimZ = defendFlag.padZ + Math.cos(ang) * 26;
+        desiredSpeed = r.targetSpeed * 0.55;
+      }
+      wantsPower = Boolean(threat);
+    } else if (order?.kind === 'escort_runner' && runnerByTeam[r.team]) {
+      // Flag rush: ride beside the runner in a wide wedge and clear the path
+      const runnerPos = runnerByTeam[r.team]!;
+      r.aiMode = 'escort';
+      const side = order.slot % 2 === 0 ? 1 : -1;
+      const rank = Math.floor(order.slot / 2) + 1;
+      aimX = runnerPos.x + side * (12 + rank * 6) + runnerPos.vx * 0.5;
+      aimZ = runnerPos.z + runnerPos.vz * 0.5 + (r.team === 'alpha' ? 8 : -8) * rank;
+      desiredSpeed = r.targetSpeed * 1.22;
+      wantsPower = Boolean(targetUnit);
     } else {
       // Roamers interchange: heal/repair at base or heal station when hurt, grab power-ups/upgrades, charge, attack, or take long routes!
       const partsDamaged = unit
@@ -769,7 +1004,7 @@ export function stepAiRivals(
       unit.wantFirePower = true;
     }
 
-    if (stations && !isCalledEscort) {
+    if (stations && !isCalledEscort && !garageNav && !aiDriveMode) {
       const route = steerAroundStations(r.team, v.posX, v.posZ, aimX, aimZ, stations, order?.stationId ?? null);
       aimX = route.x;
       aimZ = route.z;

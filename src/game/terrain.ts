@@ -107,6 +107,7 @@ export interface TerrainData {
   posts: PropPlacement[];
   gates: GateSpec[];
   stats: TerrainStats;
+  options?: TerrainGenOptions;
 }
 
 export const SURFACE_LIST: SurfaceType[] = [
@@ -407,12 +408,158 @@ function simulateThermalErosion(
   }
 }
 
-export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320): TerrainData {
+/** Station density presets: how many power stations the world gets. */
+/** 'none' is used by free-drive mode, which has no power stations. */
+export type StationDensity = 'none' | 'few' | 'mid' | 'lots';
+
+/**
+ * World editor knobs. Every value is a multiplier where 1 = the original AIM DUNE world,
+ * except waterShift which is metres added to the water level.
+ */
+export interface TerrainGenOptions {
+  relief: number; // rolling hills, ridges and terraces
+  dunes: number; // wind-sculpted dune waves
+  mountains: number; // alpine massif height
+  mesas: number; // sandstone butte height
+  warp: number; // how twisted / organic the ridgelines are
+  erosion: number; // hydraulic erosion droplet count
+  lakes: number; // depth of the ford, oasis and mud basins
+  waterShift: number; // metres added to the water plane
+  rocks: number; // boulder density
+  flora: number; // trees, palms, shrubs, grass, cacti and agaves
+  stationDensity: StationDensity;
+}
+
+export const DEFAULT_TERRAIN_OPTIONS: TerrainGenOptions = {
+  relief: 1,
+  dunes: 1,
+  mountains: 1,
+  mesas: 1,
+  warp: 1,
+  erosion: 1,
+  lakes: 1,
+  waterShift: 0,
+  rocks: 1,
+  flora: 1,
+  stationDensity: 'lots',
+};
+
+/** Station names kept per density preset (lots keeps every station of the original world). */
+const STATION_DENSITY_KEEP: Record<StationDensity, Set<string> | null> = {
+  none: new Set(),
+  lots: null,
+  mid: new Set([
+    'Repair Alpha', 'Repair Bravo', 'Repair West', 'Repair East',
+    'Armory Alpha', 'Armory Bravo',
+    'Proximity Bay', 'Rocket Foundry', 'Turbo Crest', 'Gunworks', 'Wheelworks', 'Salvo Array',
+    'Jump Thrusters', 'Shield Array', 'Overclock Bay', 'Magnet Core', 'Nano Repair', 'EMP Coil',
+    'Optics Bay', 'Blast Core',
+    'Titan Core', 'Hyper Drive',
+  ]),
+  few: new Set([
+    'Repair Alpha', 'Repair Bravo', 'Armory Alpha', 'Armory Bravo',
+    'Rocket Foundry', 'Turbo Crest', 'Gunworks', 'Shield Array', 'Overclock Bay', 'Nano Repair',
+    'Titan Core', 'Nova Reactor',
+  ]),
+};
+
+/**
+ * Landscape archetypes. Each seed picks one and its own random variation, so a new seed
+ * changes the shape of the land (mountains, mesas, dunes, lakes, ridges), not just its colours.
+ * The world editor sliders multiply on top of the archetype.
+ */
+export type LandscapeKind = 'classic' | 'dune_sea' | 'canyonlands' | 'alpine' | 'lakelands' | 'badlands' | 'plains';
+
+interface LandscapeProfile {
+  kind: LandscapeKind;
+  label: string;
+  relief: number;
+  dunes: number;
+  mountains: number;
+  mesas: number;
+  warp: number;
+  lakes: number;
+  featureScale: number; // noise frequency multiplier (bigger = tighter, busier landforms)
+  peaks: number; // number of mountain massifs
+  mesaCount: number;
+  ridgeLines: number; // long ridge spines across the map
+}
+
+const LANDSCAPES: LandscapeProfile[] = [
+  { kind: 'classic', label: 'Classic basin', relief: 1, dunes: 1, mountains: 1, mesas: 1, warp: 1, lakes: 1, featureScale: 1, peaks: 1, mesaCount: 3, ridgeLines: 0 },
+  { kind: 'dune_sea', label: 'Dune sea', relief: 0.55, dunes: 2.1, mountains: 0.35, mesas: 0.3, warp: 1.5, lakes: 0.45, featureScale: 0.8, peaks: 1, mesaCount: 1, ridgeLines: 0 },
+  { kind: 'canyonlands', label: 'Canyonlands', relief: 1.25, dunes: 0.5, mountains: 0.7, mesas: 1.9, warp: 0.9, lakes: 0.7, featureScale: 1.1, peaks: 1, mesaCount: 6, ridgeLines: 2 },
+  { kind: 'alpine', label: 'Alpine range', relief: 1.35, dunes: 0.35, mountains: 1.9, mesas: 0.4, warp: 1.1, lakes: 1.1, featureScale: 1.15, peaks: 3, mesaCount: 1, ridgeLines: 1 },
+  { kind: 'lakelands', label: 'Lakelands', relief: 0.8, dunes: 0.6, mountains: 0.8, mesas: 0.6, warp: 1.2, lakes: 2.0, featureScale: 0.95, peaks: 2, mesaCount: 2, ridgeLines: 0 },
+  { kind: 'badlands', label: 'Badlands', relief: 1.5, dunes: 0.7, mountains: 0.6, mesas: 1.2, warp: 2.0, lakes: 0.5, featureScale: 1.35, peaks: 2, mesaCount: 4, ridgeLines: 3 },
+  { kind: 'plains', label: 'Open plains', relief: 0.45, dunes: 0.8, mountains: 0.5, mesas: 0.5, warp: 0.7, lakes: 0.9, featureScale: 0.75, peaks: 1, mesaCount: 2, ridgeLines: 0 },
+];
+
+/** The original showcase seed keeps the classic AIM DUNE basin; every other seed rolls a landscape. */
+export function pickLandscape(seed: number): LandscapeProfile {
+  if (seed === 202607) return LANDSCAPES[0];
+  const rng = createRng(seed ^ 0x51ed270b);
+  const base = LANDSCAPES[Math.floor(rng() * LANDSCAPES.length) % LANDSCAPES.length];
+  const j = (v: number) => v * (0.85 + rng() * 0.3);
+  return {
+    ...base,
+    relief: j(base.relief),
+    dunes: j(base.dunes),
+    mountains: j(base.mountains),
+    mesas: j(base.mesas),
+    warp: j(base.warp),
+    lakes: j(base.lakes),
+    featureScale: j(base.featureScale),
+  };
+}
+
+export function getLandscapeLabel(seed: number): string {
+  return pickLandscape(seed).label;
+}
+
+/** Garage footprint at the map centre: deck half-extents and ramp reach along Z, scaled to the map. */
+export function getCentralGarageLayout(worldSize: number): {
+  halfW: number;
+  halfD: number;
+  rampLen: number;
+  rampHalfW: number;
+  rise: number;
+} {
+  const gs = Math.max(0.85, Math.min(1, worldSize / 1320));
+  const halfW = 70 * gs;
+  const halfD = 55 * gs;
+  // Keep both ramps clear of the field flag hills
+  const playable = (worldSize / 2) * 0.9;
+  const flagZ = playable * 0.8 * 0.64;
+  const rampLen = Math.max(60, Math.min(130, flagZ - 70 - halfD - 8));
+  const rise = Math.min(32, rampLen * 0.3);
+  return { halfW, halfD, rampLen, rampHalfW: 13 * gs + 1, rise };
+}
+
+export function generateTerrain(
+  seed = 202607,
+  gridSize = 196,
+  worldSize = 1320,
+  optionsIn: Partial<TerrainGenOptions> = {},
+): TerrainData {
+  const userOpt: TerrainGenOptions = { ...DEFAULT_TERRAIN_OPTIONS, ...optionsIn };
+  const land = pickLandscape(seed);
+  // Seed landscape times the editor sliders
+  const opt: TerrainGenOptions = {
+    ...userOpt,
+    relief: userOpt.relief * land.relief,
+    dunes: userOpt.dunes * land.dunes,
+    mountains: userOpt.mountains * land.mountains,
+    mesas: userOpt.mesas * land.mesas,
+    warp: userOpt.warp * land.warp,
+    lakes: userOpt.lakes * land.lakes,
+  };
+  const fs = land.featureScale;
   const halfSize = worldSize / 2;
   const cellSize = worldSize / (gridSize - 1);
   // Open-world playable footprint extends all the way up the climbable cliff walls!
   const playableRadius = halfSize * 0.9;
-  const waterLevel = -3.8;
+  const waterLevel = -3.8 + opt.waterShift;
   const mapScale = worldSize / 560;
   // Stations scale proportionally on the compact 1320m 6v6 arena
   const stationScale = Math.max(0.95, Math.min(3.0, worldSize / 880));
@@ -459,6 +606,40 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
     secondaryRoadPoints.push({ x: sx, z: sz });
   }
 
+  // Landscape layout from the seed: peaks, mesas and ridge spines (classic seed keeps the original)
+  const landRng = createRng(seed ^ 0x2c1b3c6d);
+  const duneAng = land.kind === 'classic' ? 0 : landRng() * Math.PI;
+  const duneDir = duneAng;
+  const duneCos = Math.cos(duneAng) || 1;
+  const duneSin = Math.sin(duneAng);
+  const peakList: Array<[number, number, number, number]> = [[peakX, peakZ, 168, 54]];
+  for (let k = 1; k < land.peaks; k++) {
+    const a = peakAngle + (k * Math.PI * 2) / land.peaks + (landRng() - 0.5) * 0.8;
+    const r = halfSize * (0.42 + landRng() * 0.14);
+    peakList.push([Math.cos(a) * r, Math.sin(a) * r, 120 + landRng() * 50, 38 + landRng() * 18]);
+  }
+  const mesaList: Array<[number, number, number, number]> =
+    land.kind === 'classic'
+      ? [
+          [-halfSize * 0.54, halfSize * 0.52, 82, 36],
+          [halfSize * 0.56, -halfSize * 0.48, 76, 32],
+          [-halfSize * 0.62, -halfSize * 0.08, 68, 28],
+        ]
+      : Array.from({ length: land.mesaCount }, () => {
+          const a = landRng() * Math.PI * 2;
+          const r = halfSize * (0.38 + landRng() * 0.26);
+          return [Math.cos(a) * r, Math.sin(a) * r, 52 + landRng() * 36, 22 + landRng() * 18] as [number, number, number, number];
+        });
+  const spineList: Array<[number, number, number, number, number, number, number]> = Array.from(
+    { length: land.ridgeLines },
+    () => {
+      const a = landRng() * Math.PI;
+      const ox = (landRng() - 0.5) * halfSize * 0.9;
+      const oz = (landRng() - 0.5) * halfSize * 0.9;
+      return [ox, oz, Math.cos(a), Math.sin(a), halfSize * (0.35 + landRng() * 0.3), 14 + landRng() * 12, 9 + landRng() * 10];
+    },
+  );
+
   // 1. Base layered geological heightfield with domain warping
   for (let gz = 0; gz < gridSize; gz++) {
     const z = -halfSize + gz * cellSize;
@@ -467,35 +648,42 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
       const idx = gz * gridSize + gx;
 
       // Domain warp for organic wind-sculpted dune ridges and canyon curves
-      const warpX = fbm2D(x * 0.0085, z * 0.0085, seed + 17, 3) * 26;
-      const warpZ = fbm2D(x * 0.0085 + 31.7, z * 0.0085 - 19.3, seed + 43, 3) * 26;
+      const warpX = fbm2D(x * 0.0085, z * 0.0085, seed + 17, 3) * 26 * opt.warp;
+      const warpZ = fbm2D(x * 0.0085 + 31.7, z * 0.0085 - 19.3, seed + 43, 3) * 26 * opt.warp;
       const wx = x + warpX;
       const wz = z + warpZ;
 
-      const rolling = fbm2D(wx * 0.011, wz * 0.011, seed + 5, 5) * 18.5;
+      const rolling = fbm2D(wx * 0.011 * fs, wz * 0.011 * fs, seed + 5, 5) * 18.5;
       const duneWave =
-        Math.sin(wx * 0.042 + wz * 0.021) * 3.8 +
-        Math.pow(Math.abs(Math.sin(wx * 0.022 - wz * 0.018)), 1.35) * 6.2;
-      const ridge = (ridgedFbm2D(wx * 0.012, wz * 0.012, seed + 91, 4) - 0.32) * 30.0;
+        Math.sin((wx * 0.042 + wz * 0.021) * fs + duneDir) * 3.8 +
+        Math.pow(Math.abs(Math.sin((wx * 0.022 * duneCos - wz * 0.018 * duneSin) * fs)), 1.35) * 6.2;
+      const ridge = (ridgedFbm2D(wx * 0.012 * fs, wz * 0.012 * fs, seed + 91, 4) - 0.32) * 30.0;
 
       // Secondary terraced canyon ridge folds for richer vertical silhouettes & varied sightlines
       const crossFold = ridgedFbm2D(wx * 0.009 - 14.2, wz * 0.011 + 8.5, seed + 177, 3);
       const terraceRaw = Math.max(0, crossFold - 0.42) * 38;
       const terraceLift = Math.floor(terraceRaw / 6.5) * 5.2 + (terraceRaw % 6.5) * 0.55;
 
-      // Higher Alpine mountain massif rising toward peakX, peakZ
-      const dPeak = Math.hypot(x - peakX, z - peakZ);
-      const massif = Math.max(0, 1 - dPeak / 168);
-      const mountainHeight = massif * massif * (54 + ridge * 1.15);
+      // Alpine massifs: the main peak plus any extra peaks this landscape rolled
+      let mountainHeight = 0;
+      for (const pk of peakList) {
+        const dPeak = Math.hypot(x - pk[0], z - pk[1]);
+        const massif = Math.max(0, 1 - dPeak / pk[2]);
+        mountainHeight = Math.max(mountainHeight, massif * massif * (pk[3] + ridge * 1.15));
+      }
+      // Long ridge spines crossing the map
+      let spineLift = 0;
+      for (const sp of spineList) {
+        const along = (x - sp[0]) * sp[2] + (z - sp[1]) * sp[3];
+        const across = Math.abs(-(x - sp[0]) * sp[3] + (z - sp[1]) * sp[2]);
+        const lenFade = smoothstep(sp[4], sp[4] * 0.6, Math.abs(along));
+        const w = sp[5] * (0.75 + 0.25 * Math.sin(along * 0.03 + sp[0]));
+        spineLift = Math.max(spineLift, smoothstep(w, w * 0.15, across) * lenFade * sp[6]);
+      }
 
       // Three dramatic stepped flat-topped sandstone mesa buttes framing outer quadrants
       let mesaLift = 0;
-      const mesas: Array<[number, number, number, number]> = [
-        [-halfSize * 0.54, halfSize * 0.52, 82, 36],
-        [halfSize * 0.56, -halfSize * 0.48, 76, 32],
-        [-halfSize * 0.62, -halfSize * 0.08, 68, 28],
-      ];
-      for (const [mx, mz, mr, mh] of mesas) {
+      for (const [mx, mz, mr, mh] of mesaList) {
         const dm = Math.hypot(x - mx, z - mz);
         if (dm < mr * 1.55) {
           const slopeT = smoothstep(mr * 1.55, mr * 0.68, dm);
@@ -538,14 +726,13 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
 
       // Combine biomes cleanly
       let h =
-        rolling * 0.88 +
-        duneWave * (0.48 + duneZone * 0.92) +
-        terraceLift * 0.42 +
-        mountainHeight +
-        mesaLift -
-        lakeCarve -
-        oasisCarve -
-        mudCarve +
+        rolling * 0.88 * opt.relief +
+        duneWave * (0.48 + duneZone * 0.92) * opt.dunes +
+        terraceLift * 0.42 * opt.relief +
+        mountainHeight * opt.mountains +
+        spineLift * opt.relief +
+        mesaLift * opt.mesas -
+        (lakeCarve + oasisCarve + mudCarve) * opt.lakes +
         outerRim +
         ripple;
 
@@ -563,7 +750,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   }
 
   // 2. Run hydraulic droplet erosion & thermal relaxation
-  const erosionDroplets = Math.min(7200, Math.round(gridSize * gridSize * 0.32));
+  const erosionDroplets = Math.round(Math.min(7200, gridSize * gridSize * 0.32) * Math.max(0, opt.erosion));
   simulateHydraulicErosion(heights, sediment, flow, gridSize, seed, erosionDroplets);
   simulateThermalErosion(heights, gridSize, cellSize, 2);
 
@@ -758,7 +945,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   // including 4 Repair Bays, 4 Armory Bays, classic + duplicate Power Stations, and 4 NEW SUPER Stations!
   const flankX = playableRadius * 0.62;
   const flankZ = barZ * 0.68;
-  const stationDefs: Array<{ name: string; type: StationType; x: number; z: number; fixedY?: number }> = [
+  const allStationDefs: Array<{ name: string; type: StationType; x: number; z: number; fixedY?: number }> = [
     // Repair & Armory hubs distributed across quadrants
     { name: 'Repair Alpha', type: 'heal', x: -flankX * 0.58, z: -flankZ * 0.96 },
     { name: 'Repair Bravo', type: 'heal', x: flankX * 0.58, z: flankZ * 0.96 },
@@ -794,9 +981,45 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
     { name: 'Rail Cannon', type: 'power_super_rail', x: 0, z: -flankZ * 0.56 },
     { name: 'Nova Reactor', type: 'power_super_nova', x: 0, z: flankZ * 0.56 },
   ];
+  const keepSet = STATION_DENSITY_KEEP[opt.stationDensity] ?? null;
+  const keptDefs = keepSet ? allStationDefs.filter((d) => keepSet.has(d.name)) : allStationDefs;
+  // Turbo Crest moves off the centre, which now holds the garage, and stations rotate as a
+  // whole by a seed angle (keeping the layout point-symmetric so neither team is favoured)
+  const garageLayout = getCentralGarageLayout(worldSize);
+  const layoutRng = createRng(seed ^ 0x7f4a7c15);
+  const layoutAngle = land.kind === 'classic' ? 0 : (layoutRng() - 0.5) * 0.9;
+  const ca = Math.cos(layoutAngle);
+  const sa = Math.sin(layoutAngle);
+  const stationDefs = keptDefs.map((d) => {
+    let x = d.x;
+    let z = d.z;
+    if (d.name === 'Turbo Crest') {
+      x = -flankX * 0.34;
+      z = flankZ * 0.12;
+    } else if (d.name === 'Rail Cannon') {
+      x = flankX * 0.3;
+      z = -flankZ * 0.56;
+    } else if (d.name === 'Nova Reactor') {
+      x = -flankX * 0.3;
+      z = flankZ * 0.56;
+    }
+    let rx = x * ca - z * sa;
+    let rz = x * sa + z * ca;
+    // Keep the garage deck and both ramps clear (push sideways, mirrored for the other team)
+    const padClear = 26 * stationScale;
+    const inDeck = Math.abs(rx) < garageLayout.halfW + padClear && Math.abs(rz) < garageLayout.halfD + padClear;
+    const inRamps =
+      Math.abs(rx) < garageLayout.rampHalfW + padClear &&
+      Math.abs(rz) < garageLayout.halfD + garageLayout.rampLen + padClear;
+    if (inDeck || inRamps) {
+      const side = rx === 0 ? (rz >= 0 ? -1 : 1) : Math.sign(rx);
+      rx = side * (inDeck ? garageLayout.halfW + padClear + 4 : garageLayout.rampHalfW + padClear + 4);
+    }
+    return { name: d.name, type: d.type, x: rx, z: rz };
+  });
   const stationPads: StationPadSpec[] = [];
-  const padFlatR = 17.5 * stationScale;
-  const padBlendR = 34.0 * stationScale;
+  const padFlatR = 21 * stationScale;
+  const padBlendR = 46.0 * stationScale;
   for (let sIdx = 0; sIdx < stationDefs.length; sIdx++) {
     const def = stationDefs[sIdx];
     let sx = def.x;
@@ -808,8 +1031,18 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
         sz += (sz - lakeZ) * 0.35;
       }
     }
-    const rawH = sampleRawHeight(heights, gridSize, halfSize, cellSize, sx, sz);
-    const padY = def.fixedY ?? Math.max(13.5, Math.min(23.5, rawH + 9.2));
+    // Stations now sit on broad ground-level plazas cut into the land around them, not on
+    // raised hilltops: the pad is levelled to the average height of the surrounding ground.
+    let sumH = 0;
+    let nH = 0;
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * Math.PI * 2;
+      for (const rr of [padFlatR * 0.6, padFlatR * 1.3, padBlendR]) {
+        sumH += sampleRawHeight(heights, gridSize, halfSize, cellSize, sx + Math.cos(a) * rr, sz + Math.sin(a) * rr);
+        nH++;
+      }
+    }
+    const padY = Math.max(waterLevel + 1.6, sumH / nH + 0.4);
     for (let gz = 0; gz < gridSize; gz++) {
       const z = -halfSize + gz * cellSize;
       for (let gx = 0; gx < gridSize; gx++) {
@@ -949,8 +1182,10 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
     agaves: [],
     posts: [],
     gates: [],
+    options: opt,
     stats: {
       seed,
+      landscape: land.label,
       erosionDroplets,
       minHeight,
       maxHeight,
@@ -981,7 +1216,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   };
 
   // Mix of small bumpy trail rocks AND big climbable/collision boulders across the open world
-  for (let i = 0; i < 270; i++) {
+  for (let i = 0; i < Math.round(270 * opt.rocks); i++) {
     const angle = propRng() * Math.PI * 2;
     const dist = 16 + propRng() * (playableRadius * 0.94);
     const rx = Math.cos(angle) * dist;
@@ -1008,7 +1243,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   }
 
   // Lush alpine pines & highland trees
-  for (let i = 0; i < 135; i++) {
+  for (let i = 0; i < Math.round(135 * opt.flora); i++) {
     const angle = propRng() * Math.PI * 2;
     const dist = 32 + propRng() * (playableRadius * 0.84);
     const tx = Math.cos(angle) * dist;
@@ -1042,7 +1277,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   for (const wc of waterCenters) {
     let placed = 0;
     let tries = 0;
-    while (placed < wc.target && tries < 420) {
+    while (placed < Math.round(wc.target * opt.flora) && tries < 420 * Math.max(1, opt.flora)) {
       tries++;
       const a = propRng() * Math.PI * 2;
       const dist = wc.rMin + propRng() * (wc.rMax - wc.rMin);
@@ -1071,7 +1306,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   // Desert Sage / Lush Shrubbery across dunes, meadows & trail edges
   let shrubsPlaced = 0;
   let shrubTries = 0;
-  while (shrubsPlaced < 200 && shrubTries < 700) {
+  while (shrubsPlaced < Math.round(200 * opt.flora) && shrubTries < 700 * Math.max(1, opt.flora)) {
     shrubTries++;
     const a = propRng() * Math.PI * 2;
     const dist = 16 + propRng() * (playableRadius * 0.84);
@@ -1099,7 +1334,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   // Lush meadow grass tufts & shoreline reeds (prefer oasis shores & grass basins)
   let grassPlaced = 0;
   let grassTries = 0;
-  while (grassPlaced < 280 && grassTries < 1600) {
+  while (grassPlaced < Math.round(280 * opt.flora) && grassTries < 1600 * Math.max(1, opt.flora)) {
     grassTries++;
     const nearOasis = grassTries % 3 !== 0;
     let gx: number;
@@ -1136,7 +1371,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   // Extra desert Saguaro Cacti across sandy flats & ridge flanks
   let cactiPlaced = 0;
   let cactiTries = 0;
-  while (cactiPlaced < 110 && cactiTries < 700) {
+  while (cactiPlaced < Math.round(110 * opt.flora) && cactiTries < 700 * Math.max(1, opt.flora)) {
     cactiTries++;
     const a = propRng() * Math.PI * 2;
     const d = 18 + propRng() * (playableRadius * 0.82);
@@ -1164,7 +1399,7 @@ export function generateTerrain(seed = 202607, gridSize = 196, worldSize = 1320)
   // Extra spiky Agave / Yucca rosettes across arid canyon floor & rocky outcrops
   let agavePlaced = 0;
   let agaveTries = 0;
-  while (agavePlaced < 165 && agaveTries < 900) {
+  while (agavePlaced < Math.round(165 * opt.flora) && agaveTries < 900 * Math.max(1, opt.flora)) {
     agaveTries++;
     const a = propRng() * Math.PI * 2;
     const d = 15 + propRng() * (playableRadius * 0.84);

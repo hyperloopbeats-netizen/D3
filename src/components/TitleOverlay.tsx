@@ -1,3 +1,5 @@
+import { MATCH_MAX_TEAM_SIZE, STATION_DENSITY_LABELS, type MatchConfig } from '../game/matchConfig';
+import type { StationDensity } from '../game/terrain';
 import type { WeatherMode } from '../game/types';
 
 interface TitleOverlayProps {
@@ -6,6 +8,9 @@ interface TitleOverlayProps {
   onStart: () => void;
   onWeatherChange: (mode: WeatherMode) => void;
   onRegenerateSeed: () => void;
+  matchConfig: MatchConfig;
+  onMatchConfigChange: (cfg: MatchConfig) => void;
+  onOpenEditor: () => void;
 }
 
 const WEATHER_OPTIONS: { id: WeatherMode; label: string }[] = [
@@ -22,7 +27,11 @@ export function TitleOverlay({
   onStart,
   onWeatherChange,
   onRegenerateSeed,
+  matchConfig,
+  onMatchConfigChange,
+  onOpenEditor,
 }: TitleOverlayProps) {
+  const sizes = Array.from({ length: MATCH_MAX_TEAM_SIZE }, (_, i) => i + 1);
   return (
     <div className="fixed inset-0 z-30 pointer-events-none flex flex-col justify-between p-5 sm:p-8 lg:p-12">
       {/* Subtle scrim only behind upper-left title region for guaranteed contrast */}
@@ -107,6 +116,147 @@ export function TitleOverlay({
           </button>
         </div>
 
+        {/* Game mode: full battle, or a free drive with no weapons, turrets or power stations */}
+        <div className="mt-4">
+          <div className="text-[10px] sm:text-[11px] font-mono-num font-bold uppercase tracking-[0.1em] text-[#fff4e4] drop-shadow-[0_1px_3px_rgba(18,12,6,0.92)]">
+            Mode
+          </div>
+          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+            {(
+              [
+                ['battle', 'Battle'],
+                ['drive', 'Free drive'],
+              ] as const
+            ).map(([mode, label]) => {
+              const active = matchConfig.mode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    if (!active) onMatchConfigChange({ ...matchConfig, mode });
+                  }}
+                  className={`tac-btn cursor-pointer min-w-[78px] px-3 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase transition-all whitespace-nowrap ${
+                    active ? 'tac-btn-auto-on text-[#e6ffef]' : 'tac-btn-olive text-[#b7ccbe]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {matchConfig.mode === 'drive' && (
+          <div className="mt-3">
+            <div className="text-[10px] sm:text-[11px] font-mono-num font-bold uppercase tracking-[0.1em] text-[#fff4e4] drop-shadow-[0_1px_3px_rgba(18,12,6,0.92)]">
+              Other buggies · no guns, turrets or stations
+            </div>
+            <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+              {[0, 1, 2, 3].map((n) => {
+                const active = matchConfig.driveCompanions === n;
+                return (
+                  <button
+                    key={n}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      if (!active) onMatchConfigChange({ ...matchConfig, driveCompanions: n });
+                    }}
+                    className={`tac-btn cursor-pointer min-w-[52px] px-2.5 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase transition-all whitespace-nowrap ${
+                      active ? 'tac-btn-auto-on text-[#e6ffef]' : 'tac-btn-olive text-[#b7ccbe]'
+                    }`}
+                  >
+                    {n === 0 ? 'Solo' : `+${n}`}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onOpenEditor();
+                }}
+                className="tac-btn tac-btn-blue cursor-pointer px-3 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase whitespace-nowrap"
+              >
+                World editor
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Match size: 1v1 up to the original 6v6, the map grows with it */}
+        {matchConfig.mode !== 'drive' && (<>
+        <div className="mt-3">
+          <div className="text-[10px] sm:text-[11px] font-mono-num font-bold uppercase tracking-[0.1em] text-[#fff4e4] drop-shadow-[0_1px_3px_rgba(18,12,6,0.92)]">
+            Match size
+          </div>
+          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+            {sizes.map((n) => {
+              const active = matchConfig.teamSize === n;
+              return (
+                <button
+                  key={n}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    if (!active) onMatchConfigChange({ ...matchConfig, teamSize: n });
+                  }}
+                  className={`tac-btn cursor-pointer min-w-[52px] px-2.5 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase transition-all whitespace-nowrap ${
+                    active ? 'tac-btn-auto-on text-[#e6ffef]' : 'tac-btn-olive text-[#b7ccbe]'
+                  }`}
+                >
+                  {n}v{n}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Power station density */}
+        <div className="mt-3">
+          <div className="text-[10px] sm:text-[11px] font-mono-num font-bold uppercase tracking-[0.1em] text-[#fff4e4] drop-shadow-[0_1px_3px_rgba(18,12,6,0.92)]">
+            Power stations
+          </div>
+          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+            {(['few', 'mid', 'lots'] as Array<Exclude<StationDensity, 'none'>>).map((dens) => {
+              const active = matchConfig.terrain.stationDensity === dens;
+              return (
+                <button
+                  key={dens}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    if (!active)
+                      onMatchConfigChange({ ...matchConfig, terrain: { ...matchConfig.terrain, stationDensity: dens } });
+                  }}
+                  className={`tac-btn cursor-pointer min-w-[64px] px-3 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase transition-all whitespace-nowrap ${
+                    active ? 'tac-btn-auto-on text-[#e6ffef]' : 'tac-btn-olive text-[#b7ccbe]'
+                  }`}
+                >
+                  {STATION_DENSITY_LABELS[dens]}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenEditor();
+              }}
+              className="tac-btn tac-btn-blue cursor-pointer px-3 py-2 text-[11px] sm:text-xs font-mono-num font-bold uppercase whitespace-nowrap"
+            >
+              World editor
+            </button>
+          </div>
+        </div>
+        </>)}
+
         {/* Weather preset selector */}
         <div className="mt-4 flex items-center gap-1.5 flex-wrap">
           {WEATHER_OPTIONS.map((w) => {
@@ -133,7 +283,7 @@ export function TitleOverlay({
       {/* Bottom single-line flat control hint */}
       <div className="relative z-10 flex items-center justify-between text-[11px] sm:text-xs font-medium text-[#fff9f0] drop-shadow-[0_1px_3px_rgba(18,12,6,0.92)]">
         <span className="tracking-wide">
-          WASD / Arrows Drive · Space Drift · C Camera · R Reset · P Pause
+          WASD / Arrows Drive · Space Drift · C Camera · Y Squad lock · R Reset · P Pause
         </span>
         <span className="hidden sm:inline font-mono-num text-[#fff4e4]">
           30 Particle Daemons

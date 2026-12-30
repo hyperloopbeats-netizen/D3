@@ -583,6 +583,23 @@ function emitParticle(
  * kind: 0 = dust/plume, 1 = clod/spark, 2 = water, 3 = snow/mote, 4 = shockwave/smoke,
  *       5 = fiery ember/plasma, 6 = heavy dark billowing smoke
  */
+type CustomParticleSink = (
+  x: number, y: number, z: number,
+  vx: number, vy: number, vz: number,
+  r: number, g: number, b: number,
+  size: number, life: number, drag: number, gravity: number, kind: number,
+) => void;
+
+let customParticleSink: CustomParticleSink | null = null;
+
+/**
+ * Route combat particles (explosions, sparks, smoke) to a GPU-simulated sink instead of the
+ * CPU pool. Pass null to fall back to the CPU pool.
+ */
+export function setCustomParticleSink(sink: CustomParticleSink | null): void {
+  customParticleSink = sink;
+}
+
 export function emitCustomParticle(
   sys: DaemonSystemState,
   x: number,
@@ -600,6 +617,10 @@ export function emitCustomParticle(
   gravity: number,
   kind: number,
 ): void {
+  if (customParticleSink) {
+    customParticleSink(x, y, z, vx, vy, vz, r, g, b, size, life, drag, gravity, kind);
+    return;
+  }
   emitParticle(sys, x, y, z, vx, vy, vz, r, g, b, size, life, drag, gravity, kind);
 }
 

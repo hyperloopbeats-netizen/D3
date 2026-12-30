@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Hud } from './components/Hud';
 import { PauseModal } from './components/PauseModal';
 import { TitleOverlay } from './components/TitleOverlay';
+import { SeedEditor } from './components/SeedEditor';
+import { DEFAULT_MATCH_CONFIG, type MatchConfig } from './game/matchConfig';
 import { SUPER_ROCKET_COOLDOWN, TEAM_TARGET_SCORE, createInitialParts } from './game/combat';
 import { AimDuneEngine } from './game/engine';
 import type { GraphicsLayerKey } from './game/graphicsGovernor';
@@ -251,6 +253,8 @@ export default function App() {
   const [radarOn, setRadarOn] = useState(true);
   const [bestGates, setBestGates] = useState<number>(() => readBestGates());
   const [contextLost, setContextLost] = useState(false);
+  const [matchConfig, setMatchConfig] = useState<MatchConfig>(DEFAULT_MATCH_CONFIG);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -287,7 +291,9 @@ export default function App() {
     });
 
     engineRef.current = engine;
+    if (params.get('debug') === '1') (window as unknown as { __engine?: AimDuneEngine }).__engine = engine;
     setTerrainData(engine.getTerrainData());
+    setMatchConfig(engine.getMatchConfig());
     document.body.dataset.state = autoStart ? 'playing' : 'title';
 
     if (autoStart) {
@@ -314,6 +320,15 @@ export default function App() {
     const nextSeed = Math.floor(10000 + Math.random() * 899999);
     engineRef.current?.regenerateTerrain(nextSeed);
     setTerrainData(engineRef.current?.getTerrainData() ?? null);
+    if (engineRef.current) setMatchConfig(engineRef.current.getMatchConfig());
+  }, []);
+
+  const handleMatchConfigChange = useCallback((cfg: MatchConfig) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.applyMatchConfig(cfg);
+    setTerrainData(eng.getTerrainData());
+    setMatchConfig(eng.getMatchConfig());
   }, []);
 
   const handleCycleCamera = useCallback(() => {
@@ -451,6 +466,14 @@ export default function App() {
     engineRef.current?.setGraphicsLayer(key, enabled);
   }, []);
 
+  const handleSetGaragePick = useCallback((pick: StationType | 'auto') => {
+    engineRef.current?.setGaragePick(pick);
+  }, []);
+
+  const handleTeamLockdown = useCallback(() => {
+    engineRef.current?.triggerTeamLockdown();
+  }, []);
+
   const handleToggleFullStopLock = useCallback(() => {
     engineRef.current?.toggleFullStopLock();
   }, []);
@@ -507,6 +530,20 @@ export default function App() {
           onStart={handleStart}
           onWeatherChange={handleWeatherChange}
           onRegenerateSeed={handleRegenerateSeed}
+          matchConfig={matchConfig}
+          onMatchConfigChange={handleMatchConfigChange}
+          onOpenEditor={() => setEditorOpen(true)}
+        />
+      )}
+
+      {gameState === 'title' && editorOpen && (
+        <SeedEditor
+          config={matchConfig}
+          onClose={() => setEditorOpen(false)}
+          onApply={(cfg) => {
+            handleMatchConfigChange(cfg);
+            setEditorOpen(false);
+          }}
         />
       )}
 
@@ -552,6 +589,8 @@ export default function App() {
           onSetGfxTier={handleSetGfxTier}
           onSetGfxLayer={handleSetGfxLayer}
           onToggleFullStopLock={handleToggleFullStopLock}
+          onTeamLockdown={handleTeamLockdown}
+          onSetGaragePick={handleSetGaragePick}
           onSetWheelMode={handleSetWheelMode}
           onTriggerNuke={handleTriggerNuke}
           onCycleNukeTarget={handleCycleNukeTarget}

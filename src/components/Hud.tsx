@@ -36,6 +36,7 @@ import {
   VolumeX,
   Wind,
   X,
+  Users,
 } from 'lucide-react';
 import type { TerrainData } from '../game/terrain';
 import {
@@ -100,6 +101,8 @@ interface HudProps {
   onSetGfxTier?: (tier: number) => void;
   onSetGfxLayer?: (key: GraphicsLayerKey, enabled: boolean) => void;
   onToggleFullStopLock?: () => void;
+  onTeamLockdown?: () => void;
+  onSetGaragePick?: (pick: StationType | 'auto') => void;
   onSetWheelMode?: (mode: WheelActionMode) => void;
   onTriggerNuke?: () => void;
   onCycleNukeTarget?: (dir?: 1 | -1) => void;
@@ -948,6 +951,8 @@ export function Hud({
   onSetGfxTier,
   onSetGfxLayer,
   onToggleFullStopLock,
+  onTeamLockdown,
+  onSetGaragePick,
   onSetWheelMode,
   onTriggerNuke,
   onCycleNukeTarget,
@@ -1112,6 +1117,7 @@ export function Hud({
         : ctf.bravoFieldFlag.carrierTeam === 'alpha'
           ? `ESCORT ${ctf.bravoFieldFlag.carrierName} · ${bravoFlagDist}M`
           : `CAPTURE FAME FLAG · ${bravoFlagDist}M`;
+  const drive = Boolean(telemetry.driveMode);
 
   return (
     <>
@@ -1655,7 +1661,9 @@ export function Hud({
                           </div>
                         ) : (
                           <span className="text-[rgba(182,218,196,0.75)] truncate">
-                            {ctf.alphaFieldFlag.carrierTeam === 'bravo'
+                            {drive
+                              ? 'FREE DRIVE · NO WEAPONS, TURRETS OR STATIONS · GARAGE RAMPS ARE OPEN'
+                              : ctf.alphaFieldFlag.carrierTeam === 'bravo'
                               ? `INTERCEPT ${ctf.alphaFieldFlag.carrierName} · ${alphaFlagDist}M`
                               : ctf.bravoFieldFlag.carrierTeam === 'alpha'
                                 ? `ESCORT ${ctf.bravoFieldFlag.carrierName} · ${bravoFlagDist}M`
@@ -1675,7 +1683,7 @@ export function Hud({
                 <div className="px-2 bg-[rgba(14,22,18,0.92)] flex items-center gap-1.5 text-[7.5px] sm:text-[9px] font-mono-num font-bold uppercase tracking-[0.04em] text-[#e6f2ea] truncate w-full min-w-0">
                   <AlertTriangle className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-[#f0b940] shrink-0" />
                   <span className="text-[#f0b940] shrink-0">TACTICAL:</span>
-                  <span className="truncate">{tacticalSummary}</span>
+                  <span className="truncate">{drive ? 'Explore the map: hills, mesas, lakes and the central garage' : tacticalSummary}</span>
                 </div>
                 <span className="tac-hazard w-1.5 shrink-0" />
               </div>
@@ -1772,7 +1780,7 @@ export function Hud({
         )}
 
         {/* WAYPOINT BADGES matching reference component sheet (`CAPTURE 285M` amber / `DEFEND 338M ▸` steel blue) */}
-        {!telemetry.droneActive &&
+        {!drive && !telemetry.droneActive &&
           telemetry.screenFlags.map((sf) => {
             const isBravoAttack = sf.side === 'bravo';
             return (
@@ -1812,7 +1820,7 @@ export function Hud({
           })}
 
         {/* COLORED POWER WHEEL WAYPOINT MARKERS (stay visible until toggled off or visited & left) */}
-        {!telemetry.droneActive &&
+        {!drive && !telemetry.droneActive &&
           telemetry.screenWaypoints.map((wp) => (
             <div
               key={wp.type}
@@ -1848,7 +1856,7 @@ export function Hud({
           ))}
 
         {/* PROJECTED NUCLEAR LOCK-ON RETICLE */}
-        {!telemetry.droneActive &&
+        {!drive && !telemetry.droneActive &&
           (telemetry.nukeState === 'locking' || telemetry.nukeState === 'armed') &&
           telemetry.nukeTargetStationId !== null && (
             <div
@@ -1885,7 +1893,7 @@ export function Hud({
           )}
 
         {/* LOWER RIGHT-SIDE GLOWING SQUAD COMMAND BUTTONS (cleanly above Nuke strip & symmetrical 3x3 button grid) */}
-        {!telemetry.droneActive && (
+        {!drive && !telemetry.droneActive && (
           <div className="fixed right-[max(8px,env(safe-area-inset-right))] sm:right-[max(12px,env(safe-area-inset-right))] bottom-[calc(max(10px,env(safe-area-inset-bottom))+170px)] sm:bottom-[calc(max(10px,env(safe-area-inset-bottom))+172px)] md:bottom-[142px] z-20 flex flex-col gap-1.5 pointer-events-auto touch-none">
             <div className="flex items-center justify-end gap-1 pr-0.5 pointer-events-none">
               <span className="h-1.5 w-1.5 rounded-full bg-cyan-300 shadow-[0_0_8px_#67e8f9] animate-pulse" />
@@ -2005,7 +2013,7 @@ export function Hud({
         )}
 
         {/* TARGETING & LOCK-ON RETICLE + TRACKING READOUT matching component sheet */}
-        {!telemetry.droneActive && telemetry.lockTargetName && telemetry.lockProgress > 0.04 && (
+        {!drive && !telemetry.droneActive && telemetry.lockTargetName && telemetry.lockProgress > 0.04 && (
           <>
             {telemetry.lockOnScreen && (
               <div
@@ -2470,6 +2478,24 @@ export function Hud({
           </div>
         )}
 
+        {drive && !telemetry.gunnerMode && (
+          <div className="pointer-events-none fixed top-[150px] left-1/2 -translate-x-1/2 z-30 border border-amber-200/70 bg-black/45 px-3 py-1 font-display text-[11px] font-extrabold uppercase tracking-[0.1em] text-amber-50">
+            Free drive · {Math.round(telemetry.speedKmh ?? 0)} km/h · {Math.max(0, (telemetry.totalUnits ?? 1) - 1)} other buggies
+          </div>
+        )}
+
+        {/* NO-FIRE ZONE badge on the garage deck and ramps */}
+        {!drive && telemetry.garage?.inSafeZone && !telemetry.gunnerMode && (
+          <div className="pointer-events-none fixed top-[150px] left-1/2 -translate-x-1/2 z-30 border border-teal-300/70 bg-black/45 px-3 py-1 font-display text-[11px] font-extrabold uppercase tracking-[0.1em] text-teal-100">
+            No-fire zone · garage
+          </div>
+        )}
+
+        {/* GARAGE PARKING SPOTS: automatic skill upgrades, player's pick or weakest first */}
+        {!drive && telemetry.garage?.onDeck && !drawerOpen && !scoreboardOpen && !atlasOpen && !gfxOpen && !telemetry.gunnerMode && (
+          <GarageParkingPanel garage={telemetry.garage} onPick={(p) => onSetGaragePick?.(p)} />
+        )}
+
         {/* COMPACT SYSTEM 1 (THERMAL / SLIPSTREAM) & WORLD READOUT */}
         <div className="pointer-events-none fixed bottom-2 left-1/2 -translate-x-1/2 hidden md:flex items-center gap-2 rounded-md border border-white/12 bg-[#090c12]/80 px-2.5 py-1 backdrop-blur-sm font-mono-num text-[9px] text-white/80 z-20">
           <span className="text-[#ff9c3b] font-bold">
@@ -2681,7 +2707,7 @@ export function Hud({
         </div>
 
         {/* Non-blocking Enemy Superstructure Siege Bar (requires 2+ teammates to breach!) */}
-        {telemetry.targetStationSiege && !drawerOpen && !scoreboardOpen && !atlasOpen && !gfxOpen && !telemetry.gunnerMode && (
+        {!drive && telemetry.targetStationSiege && !drawerOpen && !scoreboardOpen && !atlasOpen && !gfxOpen && !telemetry.gunnerMode && (
           <div className="fixed bottom-[126px] md:bottom-[72px] left-1/2 -translate-x-1/2 z-10 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-xl backdrop-blur-md bg-black/65 border border-white/25 font-mono-num text-[9px] text-white shadow-lg">
             <div className="flex flex-col gap-0.5 min-w-[185px]">
               <div className="flex items-center justify-between gap-2">
@@ -2734,7 +2760,7 @@ export function Hud({
         )}
 
         {/* Non-blocking Power Station Gun & Damage Report Card */}
-        {!telemetry.targetStationSiege && telemetry.powerStationReport && !drawerOpen && !scoreboardOpen && !atlasOpen && !gfxOpen && !telemetry.gunnerMode && (() => {
+        {!drive && !telemetry.garage?.onDeck && !telemetry.targetStationSiege && telemetry.powerStationReport && !drawerOpen && !scoreboardOpen && !atlasOpen && !gfxOpen && !telemetry.gunnerMode && (() => {
           const rpt = telemetry.powerStationReport;
           const hpPct = Math.max(0, Math.min(100, (rpt.hp / Math.max(1, rpt.maxHp)) * 100));
           const teamLabel = rpt.owner === 'alpha' ? 'AIM' : rpt.owner === 'bravo' ? 'FAME' : 'NEUTRAL';
@@ -2799,7 +2825,12 @@ export function Hud({
         })()}
 
         {/* DESKTOP BOTTOM-RIGHT: Complementary Weapon Select Card + Action Strip (with proper LOCK 2x button) */}
-        <div className="fixed bottom-4 right-4 hidden md:flex flex-col items-end gap-2 pointer-events-auto">
+        {!drive && telemetry.battle && (
+          <div className="fixed left-[172px] bottom-[92px] hidden md:block pointer-events-none z-10">
+            <BattleStrip battle={telemetry.battle} />
+          </div>
+        )}
+        {!drive && (<div className="fixed bottom-4 right-4 hidden md:flex flex-col items-end gap-2 pointer-events-auto">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -2817,6 +2848,28 @@ export function Hud({
             >
               <Shield className={`w-3.5 h-3.5 ${telemetry.fullStopLock ? 'text-cyan-200 drop-shadow-[0_0_6px_#22d3ee]' : 'text-amber-200'}`} />
               {telemetry.fullStopLock ? 'LOCKED [H]' : 'LOCK 2× [H]'}
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label="Squad lockdown: nearby teammates brace at 3x damage and systems [Y]"
+              disabled={(telemetry.battle?.lockdownCooldown ?? 0) > 0}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTeamLockdown?.();
+              }}
+              className={`tac-btn cursor-pointer px-3 py-2 text-[10.5px] font-display font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                (telemetry.battle?.lockdownActive ?? 0) > 0
+                  ? 'tac-btn-amber ring-2 ring-amber-300 shadow-[0_0_16px_rgba(255,176,32,0.6)] text-[#fff3cf]'
+                  : (telemetry.battle?.lockdownCooldown ?? 0) > 0
+                    ? 'tac-btn-olive opacity-65'
+                    : 'tac-btn-amber ring-1 ring-amber-300/50 text-[#fff3cf]'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-amber-200" />
+              {(telemetry.battle?.lockdownCooldown ?? 0) > 0
+                ? `SQUAD ${telemetry.battle?.lockdownCooldown}s`
+                : 'SQUAD LOCK 3× [Y]'}
             </button>
             <button
               type="button"
@@ -2950,11 +3003,26 @@ export function Hud({
               </div>
             </div>
           </div>
-        </div>
+        </div>)}
 
         {/* MOBILE COMPACT NUKE LAUNCHER STRIP directly above the symmetrical 3×3 grid */}
-        {onTriggerNuke && (
+        {!drive && onTriggerNuke && (
           <div className="fixed bottom-[calc(max(10px,env(safe-area-inset-bottom))+134px)] right-[max(8px,env(safe-area-inset-right))] sm:right-[max(10px,env(safe-area-inset-right))] flex items-center gap-1 pointer-events-auto md:hidden z-20">
+            <button
+              type="button"
+              aria-label="Squad lockdown [Y]"
+              disabled={(telemetry.battle?.lockdownCooldown ?? 0) > 0}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTeamLockdown?.();
+              }}
+              className={`tac-btn px-2 h-[28px] text-[8.5px] font-display font-bold uppercase flex items-center gap-1 ${
+                (telemetry.battle?.lockdownCooldown ?? 0) > 0 ? 'tac-btn-olive opacity-65' : 'tac-btn-amber text-[#fff3cf]'
+              }`}
+            >
+              <Users className="w-3 h-3" />
+              {(telemetry.battle?.lockdownCooldown ?? 0) > 0 ? `${telemetry.battle?.lockdownCooldown}s` : 'Squad 3×'}
+            </button>
             {(telemetry.nukeState === 'locking' || telemetry.nukeState === 'armed') && (telemetry.nukeStationsInRange ?? 0) > 1 && onCycleNukeTarget && (
               <button
                 type="button"
@@ -3016,7 +3084,16 @@ export function Hud({
         )}
 
         {/* MOBILE UNIFIED 3×3 SYMMETRICAL BUTTON GRID — all 9 buttons identical size & aligned */}
-        <div className="fixed bottom-[max(10px,env(safe-area-inset-bottom))] right-[max(8px,env(safe-area-inset-right))] sm:right-[max(10px,env(safe-area-inset-right))] grid grid-cols-3 gap-1 pointer-events-auto touch-none md:hidden z-20">
+        <div className="fixed bottom-[max(10px,env(safe-area-inset-bottom))] right-[max(8px,env(safe-area-inset-right))] sm:right-[max(10px,env(safe-area-inset-right))] grid grid-cols-4 gap-1 pointer-events-auto touch-none md:hidden z-20">
+          {/* GAS: 3x the area of a standard button, full grid height in column 4 under the right thumb */}
+          <button
+            type="button"
+            aria-label="Throttle gas"
+            {...bindTouch('gas')}
+            className="tac-btn tac-btn-gas col-start-4 row-start-1 row-span-3 w-[62px] sm:w-[70px] h-full text-[13px] sm:text-[14px] font-display font-extrabold uppercase tracking-[0.06em] flex items-center justify-center touch-none whitespace-nowrap"
+          >
+            Gas
+          </button>
           {/* Row 1: GUN | AUTO | JUMP */}
           <button
             type="button"
@@ -3114,7 +3191,7 @@ export function Hud({
             </span>
           </button>
 
-          {/* Row 3: DRIFT | BRK | GAS — exact same dimensions as Rows 1 & 2 */}
+          {/* Row 3: DRIFT | BRK (two cells wide); GAS fills column 4 */}
           <button
             type="button"
             aria-label="Handbrake drift"
@@ -3127,22 +3204,14 @@ export function Hud({
             type="button"
             aria-label="Brake or reverse"
             {...bindTouch('brake')}
-            className="tac-btn tac-btn-red w-[62px] sm:w-[70px] h-[40px] sm:h-[42px] text-[8.5px] sm:text-[9.5px] font-display font-bold uppercase tracking-wide flex items-center justify-center touch-none whitespace-nowrap"
+            className="tac-btn tac-btn-red col-span-2 w-full h-[40px] sm:h-[42px] text-[8.5px] sm:text-[9.5px] font-display font-bold uppercase tracking-wide flex items-center justify-center touch-none whitespace-nowrap"
           >
             Brk
-          </button>
-          <button
-            type="button"
-            aria-label="Throttle gas"
-            {...bindTouch('gas')}
-            className="tac-btn tac-btn-gas w-[62px] sm:w-[70px] h-[40px] sm:h-[42px] text-[9.5px] sm:text-[10.5px] font-display font-extrabold uppercase tracking-[0.06em] flex items-center justify-center touch-none whitespace-nowrap"
-          >
-            Gas
           </button>
         </div>
 
         {/* MOBILE BOTTOM-LEFT STEERING SLIDER (fits cleanly beside the 3×3 button grid with zero overlap) */}
-        <div className="fixed bottom-[max(10px,env(safe-area-inset-bottom))] left-[max(8px,env(safe-area-inset-left))] right-[212px] sm:right-[238px] flex items-end gap-2 pointer-events-none md:hidden z-20">
+        <div className="fixed bottom-[max(10px,env(safe-area-inset-bottom))] left-[max(8px,env(safe-area-inset-left))] right-[278px] sm:right-[312px] flex items-end gap-2 pointer-events-none md:hidden z-20">
           <div
             role="slider"
             aria-label="Steering slider"
@@ -3168,7 +3237,7 @@ export function Hud({
             }}
             onPointerCancel={releaseSteer}
             onLostPointerCapture={releaseSteer}
-            className="tac-panel relative flex-1 min-w-[140px] max-w-[320px] h-[64px] flex items-center justify-between px-3 pointer-events-auto touch-none overflow-hidden"
+            className="tac-panel relative flex-1 min-w-[88px] max-w-[320px] h-[64px] flex items-center justify-between px-3 pointer-events-auto touch-none overflow-hidden"
           >
             {/* Hazard warning strips along top & bottom edges */}
             <span className="tac-hazard absolute top-0 left-4 w-9 h-[3px] opacity-80 pointer-events-none" />
@@ -3391,5 +3460,133 @@ export function Hud({
         </div>
       )}
     </>
+  );
+}
+
+const POSTURE_LABELS: Record<string, string> = {
+  balanced: 'Balanced',
+  aggressive: 'Siege',
+  defensive: 'Hold',
+  expand: 'Expand',
+  flag_rush: 'Flag rush',
+};
+
+/** Group odds and team momentum readout (numbers from battleMath.ts). */
+function BattleStrip({ battle }: { battle: NonNullable<TelemetrySnapshot['battle']> }) {
+  const mult = battle.attackMult;
+  const multColor = mult >= 1.02 ? 'text-[#5ef29e]' : mult <= 0.98 ? 'text-[#ff8a8a]' : 'text-[#e6f8ec]';
+  return (
+    <div className="tac-screen px-2.5 py-1.5 min-w-[236px] font-mono-num text-[9.5px] text-[#c2e4cc]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="uppercase text-[8px] text-[#9cc2aa]">Battle momentum · {battle.teamSize}v{battle.teamSize}</span>
+        <span className={`font-bold text-[11px] ${multColor}`}>DMG ×{mult.toFixed(2)}</span>
+      </div>
+      <div className="mt-1 flex items-center gap-1.5">
+        <span className="w-9 text-[#ff9b4a] font-bold">AIM</span>
+        <span className="flex-1 h-[5px] bg-white/10">
+          <span className="block h-full bg-[#ff8c1a]" style={{ width: `${battle.alphaMomentum}%` }} />
+        </span>
+        <span className="w-6 text-right">{battle.alphaMomentum}</span>
+      </div>
+      <div className="mt-0.5 flex items-center gap-1.5">
+        <span className="w-9 text-[#ff6b75] font-bold">FAME</span>
+        <span className="flex-1 h-[5px] bg-white/10">
+          <span className="block h-full bg-[#ff3b47]" style={{ width: `${battle.bravoMomentum}%` }} />
+        </span>
+        <span className="w-6 text-right">{battle.bravoMomentum}</span>
+      </div>
+      <div className="mt-1 flex justify-between gap-2">
+        <span>
+          Fight {battle.groupAllies}v{battle.groupEnemies}
+          {battle.groupEnemies > 0 ? ` · P${battle.allyPower} vs P${battle.enemyPower}` : ' · no contact'}
+        </span>
+        <span className="text-[#ffe08a]">P{battle.playerPower}</span>
+      </div>
+      {battle.postures && (
+        <div className="mt-0.5 flex justify-between gap-2 text-[8.5px] uppercase">
+          <span>AIM plan: <span className="text-[#ffb36b]">{POSTURE_LABELS[battle.postures.alpha] ?? battle.postures.alpha}</span></span>
+          <span>FAME plan: <span className="text-[#ff8a92]">{POSTURE_LABELS[battle.postures.bravo] ?? battle.postures.bravo}</span></span>
+        </div>
+      )}
+      {(battle.lockdownActive > 0 || battle.lockdownCombo > 0) && (
+        <div className="mt-0.5 text-[#ffb020] font-bold">
+          Lockdown {battle.lockdownActive} locked{battle.lockdownCombo > 0 ? ` · combo +${battle.lockdownCombo}` : ''}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const GARAGE_SKILL_LABELS: Array<[StationType, string]> = [
+  ['power_guns', 'Guns'],
+  ['power_shield', 'Shield'],
+  ['power_speed', 'Speed'],
+  ['power_rocket', 'Rockets'],
+  ['power_regen', 'Regen'],
+  ['power_wheels', 'Wheels'],
+  ['power_multishot', 'Multishot'],
+  ['power_jump', 'Jump'],
+  ['power_reload', 'Overclock'],
+  ['power_magnet', 'Magnet'],
+  ['power_emp', 'EMP'],
+  ['power_crit', 'Optics'],
+  ['power_blast', 'Blast'],
+  ['power_proximity', 'Proximity'],
+];
+
+/** Parking-spot panel shown on the garage deck: progress and which skill to upgrade. */
+function GarageParkingPanel({
+  garage,
+  onPick,
+}: {
+  garage: NonNullable<TelemetrySnapshot['garage']>;
+  onPick: (pick: StationType | 'auto') => void;
+}) {
+  const label = (k: StationType | null) => GARAGE_SKILL_LABELS.find(([t]) => t === k)?.[1] ?? '—';
+  const status =
+    garage.cooldownSec > 0
+      ? `Spots rest your buggy for ${garage.cooldownSec}s`
+      : garage.spot === null
+        ? `Stop in a free spot (${garage.spotsFree}/${garage.spotsTotal} free)`
+        : garage.levelsThisVisit >= garage.maxPerVisit
+          ? 'Visit complete'
+          : `Spot ${garage.spot + 1} · upgrading ${label(garage.nextSkill)} ${garage.progressPct}%`;
+  return (
+    <div className="pointer-events-auto fixed top-[182px] right-[max(8px,env(safe-area-inset-right))] md:right-4 z-30 w-[268px] max-w-[calc(100vw-16px)] tac-screen px-2.5 py-2 font-mono-num text-[10px] text-[#d8f4e6]">
+      <div className="flex items-center justify-between">
+        <span className="font-display font-bold text-[11px] uppercase tracking-[0.06em] text-teal-100">Garage parking</span>
+        <span>{garage.levelsThisVisit}/{garage.maxPerVisit} levels</span>
+      </div>
+      <div className="mt-1 h-[5px] bg-white/10">
+        <span className="block h-full bg-teal-300" style={{ width: `${garage.spot === null ? 0 : garage.progressPct}%` }} />
+      </div>
+      <div className="mt-1 text-[9.5px]">{status}</div>
+      <div className="mt-1.5 text-[8.5px] uppercase text-[#9cc2aa]">Upgrade</div>
+      <div className="mt-0.5 flex flex-wrap gap-1">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.currentTarget.blur();
+            onPick('auto');
+          }}
+          className={`tac-btn px-2 py-1 text-[9px] font-bold uppercase ${garage.pick === 'auto' ? 'tac-btn-auto-on' : 'tac-btn-olive'}`}
+        >
+          Auto · weakest
+        </button>
+        {GARAGE_SKILL_LABELS.map(([t, l]) => (
+          <button
+            key={t}
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onPick(t);
+            }}
+            className={`tac-btn px-1.5 py-1 text-[9px] font-bold uppercase ${garage.pick === t ? 'tac-btn-auto-on' : 'tac-btn-olive'}`}
+          >
+            {l}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }

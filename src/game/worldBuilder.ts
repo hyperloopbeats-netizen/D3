@@ -1,6 +1,8 @@
 import * as THREE from 'three';
-import { createRng, isProtectedTerrainZone, sampleTerrainHeight, SURFACE_LIST, type CraterBounds, type TerrainData } from './terrain';
+import { createRng, getCentralGarageLayout, isProtectedTerrainZone, sampleTerrainHeight, SURFACE_LIST, type CraterBounds, type TerrainData } from './terrain';
 import type { ProceduralTextures } from './textures';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { getStationWeaponClass, type StationWeaponClass } from './stationWeapons';
 import type { ActiveWeather, HealingGarageInfo, StationType, SurfaceType } from './types';
 
 export interface NanoLaserArmVisual {
@@ -48,6 +50,8 @@ export interface ArenaStationVisual {
     baseLocal: THREE.Vector3;
     recoil: number;
     muzzleFlashTimer: number;
+    aimTargetId?: number | null;
+    aligned?: boolean;
   }>;
   turretMat: THREE.MeshStandardMaterial;
   threatMats?: {
@@ -2502,6 +2506,21 @@ export function buildWorldMeshes(
     tFlashSpikeGeo.translate(0, 0, 0.62);
     const tFlashCoreGeo = new THREE.SphereGeometry(0.28, 8, 6);
 
+    const gunClass = getStationWeaponClass(type);
+    const gunKit: StationGunKit = {
+      gunMetal: tGunMetalMat,
+      steel: matSteelLight,
+      housing: turretMat,
+      accent: tAccentMat,
+      barrelGeo: tBarrelGeo,
+      shroudGeo: tShroudGeo,
+      coilGeo: tCoilRingGeo,
+      brakeGeo: tBrakeGeo,
+      capGeo: tCapGeo,
+      podGeo: tPodGeo,
+      podGlowGeo: tPodGlowGeo,
+      glowGeo: tGlowGeo,
+    };
     for (let t = 0; t < 10; t++) {
       const ang = (t / 10) * Math.PI * 2;
       const mountR = Math.max(radius - 1.1, 5.6);
@@ -2563,47 +2582,17 @@ export function buildWorldMeshes(
       const ledBlue = new THREE.Mesh(tLedGeo, threatMats.blue);
       ledBlue.position.set(0.2, 0.59, 0.16);
       head.add(ledBlue);
+      mergeStaticMeshesByMaterial(head);
 
       // Pitch pivot holding heavy dual-barrel rail/autocannons, acceleration coils, muzzle brakes & side missile pod
       const barrelPivot = new THREE.Group();
       barrelPivot.position.set(0, 0.05, 0.48);
       const barrelGroup = new THREE.Group();
-      for (const bx of [-0.26, 0.26]) {
-        const barrel = new THREE.Mesh(tBarrelGeo, tGunMetalMat);
-        barrel.position.set(bx, 0, 1.15);
-        barrelGroup.add(barrel);
-
-        const shroud = new THREE.Mesh(tShroudGeo, matSteelLight);
-        shroud.position.set(bx, 0, 0.52);
-        barrelGroup.add(shroud);
-
-        // Fluted glowing plasma rail acceleration rings along each barrel
-        for (const rz of [1.15, 1.55, 1.92]) {
-          const coil = new THREE.Mesh(tCoilRingGeo, tAccentMat);
-          coil.position.set(bx, 0, rz);
-          barrelGroup.add(coil);
-        }
-
-        const brake = new THREE.Mesh(tBrakeGeo, turretMat);
-        brake.position.set(bx, 0, 2.3);
-        barrelGroup.add(brake);
-
-        const glowTip = new THREE.Mesh(tCapGeo, tAccentMat);
-        glowTip.position.set(bx, 0, 2.18);
-        glowTip.scale.set(0.7, 0.7, 0.35);
-        barrelGroup.add(glowTip);
-      }
-      // Side armored mini-missile pod
-      const pod = new THREE.Mesh(tPodGeo, tGunMetalMat);
-      pod.position.set(0.62, 0.16, 0.18);
-      barrelGroup.add(pod);
-      const podGlow = new THREE.Mesh(tPodGlowGeo, tAccentMat);
-      podGlow.position.set(0.62, 0.16, 0.57);
-      barrelGroup.add(podGlow);
-
+      // Weapon-family gun: each station family now has its own silhouette (see stationWeapons.ts)
+      const muzzleZ = buildStationGun(gunClass, barrelGroup, gunKit);
       // Additive 3D multi-spike Muzzle Flash Starburst (flares brightly when turret fires!)
       const muzzleFlash = new THREE.Group();
-      muzzleFlash.position.set(0, 0, 2.48);
+      muzzleFlash.position.set(0, 0, muzzleZ);
       const fCore = new THREE.Mesh(tFlashCoreGeo, tFlashCoreMat);
       muzzleFlash.add(fCore);
       for (let sp = 0; sp < 4; sp++) {
@@ -2616,6 +2605,7 @@ export function buildWorldMeshes(
         muzzleFlash.add(spike);
       }
       muzzleFlash.visible = false;
+      mergeStaticMeshesByMaterial(barrelGroup);
       barrelGroup.add(muzzleFlash);
 
       barrelPivot.add(barrelGroup);
@@ -3173,30 +3163,32 @@ export function buildWorldMeshes(
   // Features open 360-degree wrap-around driving lanes, 4-way drive-through glass pavilion,
   // 6 glowing rehab pads, dual wide sloped ramps (North & West), and GPU-safe materials.
   const garageDisposables: Array<{ dispose: () => void }> = [];
-  const garageX = 215;
-  const garageZ = -260;
-  const garageWidth = 140;
-  const garageDepth = 110;
-  const bayStartZ = garageZ - 55; // -315 (North edge)
-  const bayEndZ = garageZ + 22; // -238 (Pavilion front opening onto grand South terrace)
-  const terraceStartZ = bayEndZ; // -238
-  const terraceEndZ = garageZ + 55; // -205 (Panoramic South overlook facing battlefield)
+  // The garage now stands at the centre of the map, a no-fire zone both teams can drive up to
+  // from their own side: one ramp faces each base. Its size and ramps scale with the map.
+  const gLayout = getCentralGarageLayout(terrain.worldSize);
+  const garageX = 0;
+  const garageZ = 0;
+  const garageWidth = gLayout.halfW * 2;
+  const garageDepth = gLayout.halfD * 2;
+  const bayStartZ = garageZ - gLayout.halfD; // North edge (Alpha side)
+  const bayEndZ = garageZ + gLayout.halfD * 0.4; // Pavilion front opening onto the South terrace
+  const terraceStartZ = bayEndZ;
+  const terraceEndZ = garageZ + gLayout.halfD; // South edge (Fame side)
 
   // Primary North wide sloped ramp
-  const rampWidth = 26;
-  const rampStartZ = bayStartZ - 130; // -445
-  const rampEndZ = bayStartZ; // -315
+  const rampWidth = gLayout.rampHalfW * 2;
+  const rampStartZ = bayStartZ - gLayout.rampLen;
+  const rampEndZ = bayStartZ;
 
   // Secondary West wide sloped ramp heading straight toward center battlefield
-  const ramp2Width = 24;
-  const ramp2EndX = garageX - garageWidth * 0.5; // 145 (West deck edge)
-  const ramp2StartX = ramp2EndX - 120; // 25
-  const ramp2CenterZ = garageZ + 20; // -240
+  // Secondary South ramp mirrors the North one, so each team has its own way up
+  const rampSouthStartZ = terraceEndZ + gLayout.rampLen; // low end on the ground
+  const rampSouthEndZ = terraceEndZ; // deck edge
 
   const groundUnderGarage = sampleTerrainHeight(terrain, garageX, garageZ);
   const rampStartY = sampleTerrainHeight(terrain, garageX, rampStartZ) + 0.15;
-  const ramp2StartY = sampleTerrainHeight(terrain, ramp2StartX, ramp2CenterZ) + 0.15;
-  const deckY = Math.max(groundUnderGarage + 32, terrain.waterLevel + 36);
+  const rampSouthStartY = sampleTerrainHeight(terrain, garageX, rampSouthStartZ) + 0.15;
+  const deckY = Math.max(groundUnderGarage + gLayout.rise, terrain.waterLevel + gLayout.rise + 4);
 
   const garage: HealingGarageInfo = {
     x: garageX,
@@ -3215,13 +3207,11 @@ export function buildWorldMeshes(
     rampEndZ,
     rampWidth,
     rampStartY,
-    radius: 82,
-    ramp2StartX,
-    ramp2StartZ: ramp2CenterZ,
-    ramp2EndX,
-    ramp2EndZ: ramp2CenterZ,
-    ramp2Width,
-    ramp2StartY,
+    radius: Math.hypot(gLayout.halfW, gLayout.halfD),
+    rampSouthStartZ,
+    rampSouthEndZ,
+    rampSouthStartY,
+    parkingSpots: [],
   };
 
   const gGroup = new THREE.Group();
@@ -3316,8 +3306,8 @@ export function buildWorldMeshes(
   gGroup.add(westRim);
 
   // 12 sturdy concrete support piers grounded deep beneath the massive deck
-  const pillarOffsetsX = [-58, -20, 20, 58];
-  const pillarOffsetsZ = [-44, 0, 44];
+  const pillarOffsetsX = [-0.83, -0.29, 0.29, 0.83].map((f) => f * gLayout.halfW);
+  const pillarOffsetsZ = [-0.8, 0, 0.8].map((f) => f * gLayout.halfD);
   const sharedPillarGeo = trackGeo(new THREE.CylinderGeometry(2.4, 3.3, 1, 8));
   for (const ox of pillarOffsetsX) {
     for (const oz of pillarOffsetsZ) {
@@ -3364,36 +3354,68 @@ export function buildWorldMeshes(
     gGroup.add(rail);
   }
 
-  // Secondary West wide sloped drive-up/exit ramp (120m long x 24m wide) facing center battlefield!
-  const ramp2Run = ramp2EndX - ramp2StartX;
-  const ramp2Rise = deckY - ramp2StartY;
-  const ramp2Len = Math.hypot(ramp2Run, ramp2Rise);
-  const ramp2Pitch = Math.atan2(ramp2Rise, ramp2Run);
-  const ramp2Mesh = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(ramp2Len, 1.8, ramp2Width)),
-    gConcreteMat,
-  );
-  ramp2Mesh.position.set(
-    (ramp2StartX + ramp2EndX) * 0.5,
-    (ramp2StartY + deckY) * 0.5 - 0.9,
-    ramp2CenterZ,
-  );
-  ramp2Mesh.rotation.z = ramp2Pitch;
-  ramp2Mesh.receiveShadow = true;
-  gGroup.add(ramp2Mesh);
-
+  // Secondary South ramp (Fame side), mirror of the North ramp
+  const rampSRun = rampSouthStartZ - rampSouthEndZ;
+  const rampSRise = deckY - rampSouthStartY;
+  const rampSLen = Math.hypot(rampSRun, rampSRise);
+  const rampSPitch = Math.atan2(rampSRise, rampSRun);
+  const rampSMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(rampWidth, 1.8, rampSLen)), gConcreteMat);
+  rampSMesh.position.set(garageX, (rampSouthStartY + deckY) * 0.5 - 0.9, (rampSouthStartZ + rampSouthEndZ) * 0.5);
+  rampSMesh.rotation.x = rampSPitch;
+  rampSMesh.receiveShadow = true;
+  gGroup.add(rampSMesh);
   for (const side of [-1, 1]) {
-    const rail2 = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(ramp2Len, 1.0, 0.55)),
+    const railS = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.55, 1.0, rampSLen)),
       side < 0 ? gOrangeTrimMat : gTealGlowMat,
     );
-    rail2.position.set(
-      (ramp2StartX + ramp2EndX) * 0.5,
-      (ramp2StartY + deckY) * 0.5 + 0.5,
-      ramp2CenterZ + side * (ramp2Width * 0.5 - 0.3),
-    );
-    rail2.rotation.z = ramp2Pitch;
-    gGroup.add(rail2);
+    railS.position.set(garageX + side * (rampWidth * 0.5 - 0.3), (rampSouthStartY + deckY) * 0.5 + 0.5, (rampSouthStartZ + rampSouthEndZ) * 0.5);
+    railS.rotation.x = rampSPitch;
+    gGroup.add(railS);
+  }
+
+  // No-fire zone markers: red-white hazard gates where each ramp meets the ground
+  const gateMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff3b3b }));
+  const gateWhite = trackMat(new THREE.MeshBasicMaterial({ color: 0xf4f4f4 }));
+  const gatePostGeo = trackGeo(new THREE.BoxGeometry(0.9, 7, 0.9));
+  const gateBarGeo = trackGeo(new THREE.BoxGeometry(rampWidth + 1.8, 0.9, 0.5));
+  for (const [gz, gy] of [[rampStartZ, rampStartY], [rampSouthStartZ, rampSouthStartY]] as const) {
+    for (const side of [-1, 1]) {
+      const post = new THREE.Mesh(gatePostGeo, side < 0 ? gateMat : gateWhite);
+      post.position.set(garageX + side * (rampWidth * 0.5 + 0.9), gy + 3.5, gz);
+      gGroup.add(post);
+    }
+    const bar = new THREE.Mesh(gateBarGeo, gateMat);
+    bar.position.set(garageX, gy + 7.2, gz);
+    gGroup.add(bar);
+  }
+
+  // Individual parking spots along the East and West lanes. Each one upgrades the parked
+  // buggy's skills automatically (see combat.ts stepGarageParking).
+  const spotMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x2dd4bf, transparent: true, opacity: 0.85 }));
+  const spotFillMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x0f3b3a, transparent: true, opacity: 0.55, depthWrite: false }));
+  const spotLineGeo = trackGeo(new THREE.BoxGeometry(0.35, 0.06, 9.5));
+  const spotEndGeo = trackGeo(new THREE.BoxGeometry(5.6, 0.06, 0.35));
+  const spotFillGeo = trackGeo(new THREE.PlaneGeometry(5.4, 9.2));
+  const spotsPerSide = Math.max(3, Math.min(5, Math.floor((garageDepth - 16) / 13)));
+  for (const side of [-1, 1]) {
+    const laneX = garageX + side * (garageWidth * 0.5 - 7.5);
+    for (let k = 0; k < spotsPerSide; k++) {
+      const sz = garageZ - (spotsPerSide - 1) * 6.5 + k * 13;
+      const fill = new THREE.Mesh(spotFillGeo, spotFillMat);
+      fill.rotation.x = -Math.PI / 2;
+      fill.position.set(laneX, deckY + 0.07, sz);
+      gGroup.add(fill);
+      for (const lx of [-2.8, 2.8]) {
+        const line = new THREE.Mesh(spotLineGeo, spotMat);
+        line.position.set(laneX + lx, deckY + 0.08, sz);
+        gGroup.add(line);
+      }
+      const end = new THREE.Mesh(spotEndGeo, spotMat);
+      end.position.set(laneX + side * 0, deckY + 0.08, sz - 4.75);
+      gGroup.add(end);
+      garage.parkingSpots!.push({ x: laneX, z: sz, yaw: side > 0 ? Math.PI / 2 : -Math.PI / 2 });
+    }
   }
 
   // Central Soaring Bulletproof & Soundproof Rehab Pavilion (76m x 46m centered at garageX, garageZ-12)
@@ -3697,18 +3719,20 @@ export function buildWorldMeshes(
   // Wide low panoramic glass balustrades along the grand South battlefield overlook & East flank
   // (Low & open above so you have an unobstructed 180-degree view of the entire battlefield!)
   const glassH = 4.2;
-  const southGlass = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(garageWidth - 2, glassH, 0.4)),
-    gGlassMat,
-  );
-  southGlass.position.set(garageX, deckY + glassH * 0.5, terraceEndZ - 0.4);
-  gGroup.add(southGlass);
-  const southRail = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(garageWidth, 0.32, 0.55)),
-    gTealGlowMat,
-  );
-  southRail.position.set(garageX, deckY + glassH + 0.1, terraceEndZ - 0.4);
-  gGroup.add(southRail);
+  // South balustrade in two halves, leaving the opening onto the South ramp
+  const glassSegW = (garageWidth - rampWidth) * 0.5 - 1;
+  for (const side of [-1, 1]) {
+    const segX = garageX + side * (rampWidth * 0.5 + glassSegW * 0.5 + 0.5);
+    const southGlass = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(glassSegW, glassH, 0.4)), gGlassMat);
+    southGlass.position.set(segX, deckY + glassH * 0.5, terraceEndZ - 0.4);
+    gGroup.add(southGlass);
+    const southRail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(glassSegW + 1, 0.32, 0.55)), gTealGlowMat);
+    southRail.position.set(segX, deckY + glassH + 0.1, terraceEndZ - 0.4);
+    gGroup.add(southRail);
+  }
+  const westGlass = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.4, glassH, garageDepth - 2)), gGlassMat);
+  westGlass.position.set(garageX - garageWidth * 0.5 + 0.4, deckY + glassH * 0.5, garageZ);
+  gGroup.add(westGlass);
 
   // East panoramic glass overlook
   const eastGlass = new THREE.Mesh(
@@ -3721,6 +3745,7 @@ export function buildWorldMeshes(
   // Subtle steel mullions along the South panoramic overlook
   const mullionGeo = trackGeo(new THREE.BoxGeometry(0.55, glassH + 0.3, 0.7));
   for (let i = -5; i <= 5; i++) {
+    if (Math.abs(i * 13.0) < rampWidth * 0.5 + 1 || Math.abs(i * 13.0) > garageWidth * 0.5 - 1) continue;
     const mullion = new THREE.Mesh(mullionGeo, gSteelMat);
     mullion.position.set(garageX + i * 13.0, deckY + glassH * 0.5, terraceEndZ - 0.4);
     gGroup.add(mullion);
@@ -4510,4 +4535,160 @@ export function getWeatherPalette(weather: ActiveWeather): {
         cloudCover: 0.34,
       };
   }
+}
+
+interface StationGunKit {
+  gunMetal: THREE.Material;
+  steel: THREE.Material;
+  housing: THREE.Material;
+  accent: THREE.Material;
+  barrelGeo: THREE.BufferGeometry;
+  shroudGeo: THREE.BufferGeometry;
+  coilGeo: THREE.BufferGeometry;
+  brakeGeo: THREE.BufferGeometry;
+  capGeo: THREE.BufferGeometry;
+  podGeo: THREE.BufferGeometry;
+  podGlowGeo: THREE.BufferGeometry;
+  glowGeo: THREE.BufferGeometry;
+}
+
+const gunShapeCache = new Map<string, THREE.BufferGeometry>();
+function gunShape(key: string, make: () => THREE.BufferGeometry): THREE.BufferGeometry {
+  let g = gunShapeCache.get(key);
+  if (!g) {
+    g = make();
+    gunShapeCache.set(key, g);
+  }
+  return g;
+}
+
+/**
+ * Builds the gun for one station weapon family into `group` (barrels point along +Z) and
+ * returns the muzzle distance. Autocannons keep the twin barrels; missile batteries get a
+ * six-tube launcher box, rail cannons one long coil-wrapped barrel, ion projectors a pronged
+ * emitter around a glowing core, flak shredders four short barrels with cooling fins, and
+ * repair beacons a dish emitter.
+ */
+function buildStationGun(cls: StationWeaponClass, group: THREE.Group, k: StationGunKit): number {
+  const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, sx = 1, sy = 1, sz = 1) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.scale.set(sx, sy, sz);
+    group.add(m);
+    return m;
+  };
+  switch (cls) {
+    case 'missile': {
+      const box = gunShape('missileBox', () => new THREE.BoxGeometry(1.18, 0.78, 1.1));
+      const tube = gunShape('missileTube', () => new THREE.CylinderGeometry(0.15, 0.15, 0.16, 10).rotateX(Math.PI * 0.5));
+      add(box, k.housing, 0, 0.06, 0.62);
+      add(gunShape('missileRail', () => new THREE.BoxGeometry(1.3, 0.08, 1.2)), k.steel, 0, 0.5, 0.6);
+      for (let row = 0; row < 2; row++) {
+        for (let col = 0; col < 3; col++) {
+          add(tube, k.gunMetal, (col - 1) * 0.36, -0.12 + row * 0.36, 1.2);
+          add(k.capGeo, k.accent, (col - 1) * 0.36, -0.12 + row * 0.36, 1.25, 1.1, 1.1, 0.3);
+        }
+      }
+      return 1.35;
+    }
+    case 'rail': {
+      add(k.barrelGeo, k.gunMetal, 0, 0, 1.75, 1.35, 1.35, 1.5);
+      add(k.shroudGeo, k.steel, 0, 0, 0.62, 1.5, 1.5, 1.2);
+      const railBar = gunShape('railBar', () => new THREE.BoxGeometry(0.07, 0.07, 3.0));
+      add(railBar, k.steel, 0, 0.22, 1.85);
+      add(railBar, k.steel, 0, -0.22, 1.85);
+      for (const rz of [1.0, 1.55, 2.1, 2.65, 3.15]) add(k.coilGeo, k.accent, 0, 0, rz, 1.7, 1.7, 1.7);
+      add(k.podGeo, k.gunMetal, 0, 0.34, 0.25, 1.4, 0.8, 1.2);
+      add(k.glowGeo, k.accent, 0, 0, 3.45, 0.75, 0.75, 0.75);
+      return 3.55;
+    }
+    case 'ion': {
+      add(k.barrelGeo, k.gunMetal, 0, 0, 0.85, 1.6, 1.6, 0.55);
+      const prong = gunShape('ionProng', () => new THREE.ConeGeometry(0.07, 0.95, 5).rotateX(Math.PI * 0.5));
+      for (let p = 0; p < 3; p++) {
+        const a = (p / 3) * Math.PI * 2;
+        const m = add(prong, k.steel, Math.cos(a) * 0.3, Math.sin(a) * 0.3, 1.55);
+        m.rotation.set(-Math.sin(a) * 0.25, Math.cos(a) * 0.25, 0);
+      }
+      add(k.glowGeo, k.accent, 0, 0, 1.6, 1.5, 1.5, 1.5);
+      add(k.coilGeo, k.accent, 0, 0, 1.12, 2.4, 2.4, 2.4);
+      return 1.9;
+    }
+    case 'flak': {
+      for (const bx of [-0.19, 0.19]) {
+        for (const by of [-0.16, 0.16]) {
+          add(k.barrelGeo, k.gunMetal, bx, by, 0.95, 0.85, 0.85, 0.58);
+          add(k.brakeGeo, k.housing, bx, by, 1.62, 0.85, 0.85, 0.9);
+        }
+      }
+      const fin = gunShape('flakFin', () => new THREE.BoxGeometry(0.9, 0.04, 0.12));
+      for (const fz of [0.45, 0.62, 0.79]) add(fin, k.steel, 0, 0, fz);
+      add(k.shroudGeo, k.steel, 0, 0, 0.35, 2.4, 2.0, 0.7);
+      return 1.75;
+    }
+    case 'repair': {
+      const dish = gunShape('repairDish', () => new THREE.CylinderGeometry(0.55, 0.22, 0.22, 14).rotateX(Math.PI * 0.5));
+      add(k.shroudGeo, k.steel, 0, 0, 0.45, 1.3, 1.3, 0.8);
+      add(dish, k.housing, 0, 0, 0.95);
+      const crossH = gunShape('repairCrossH', () => new THREE.BoxGeometry(0.42, 0.12, 0.06));
+      const crossV = gunShape('repairCrossV', () => new THREE.BoxGeometry(0.12, 0.42, 0.06));
+      add(crossH, k.accent, 0, 0, 1.08);
+      add(crossV, k.accent, 0, 0, 1.08);
+      return 1.2;
+    }
+    case 'autocannon':
+    default: {
+      for (const bx of [-0.26, 0.26]) {
+        add(k.barrelGeo, k.gunMetal, bx, 0, 1.15);
+        add(k.shroudGeo, k.steel, bx, 0, 0.52);
+        for (const rz of [1.15, 1.55, 1.92]) add(k.coilGeo, k.accent, bx, 0, rz);
+        add(k.brakeGeo, k.housing, bx, 0, 2.3);
+        add(k.capGeo, k.accent, bx, 0, 2.18, 0.7, 0.7, 0.35);
+      }
+      add(k.podGeo, k.gunMetal, 0.62, 0.16, 0.18);
+      add(k.podGlowGeo, k.accent, 0.62, 0.16, 0.57);
+      return 2.48;
+    }
+  }
+}
+
+/**
+ * Replaces a group's plain static child meshes with one merged mesh per material, cutting the
+ * draw calls of each turret roughly in half. Child groups and animated parts are left alone.
+ */
+function mergeStaticMeshesByMaterial(group: THREE.Group): void {
+  const buckets = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  const toRemove: THREE.Mesh[] = [];
+  for (const child of group.children) {
+    const mesh = child as THREE.Mesh;
+    if (!mesh.isMesh || Array.isArray(mesh.material) || mesh.children.length > 0) continue;
+    mesh.updateMatrix();
+    const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
+    g.applyMatrix4(mesh.matrix);
+    for (const name of Object.keys(g.attributes)) {
+      if (name !== 'position' && name !== 'normal' && name !== 'uv') g.deleteAttribute(name);
+    }
+    const mat = mesh.material as THREE.Material;
+    const list = buckets.get(mat) ?? [];
+    list.push(g);
+    buckets.set(mat, list);
+    toRemove.push(mesh);
+  }
+  for (const [mat, geos] of buckets) {
+    if (geos.length < 2) {
+      geos.forEach((g) => g.dispose());
+      // keep the original single mesh as it was
+      const keep = toRemove.findIndex((m) => m.material === mat);
+      if (keep >= 0) toRemove.splice(keep, 1);
+      continue;
+    }
+    const merged = mergeGeometries(geos, false);
+    geos.forEach((g) => g.dispose());
+    if (!merged) {
+      for (let i = toRemove.length - 1; i >= 0; i--) if (toRemove[i].material === mat) toRemove.splice(i, 1);
+      continue;
+    }
+    group.add(new THREE.Mesh(merged, mat));
+  }
+  for (const m of toRemove) group.remove(m);
 }

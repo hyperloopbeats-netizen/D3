@@ -1,3 +1,19 @@
+import {
+  ENGAGEMENT_RADIUS,
+  LOCKDOWN_COMBO_RADIUS,
+  LOCKDOWN_COOLDOWN,
+  LOCKDOWN_DURATION,
+  LOCKDOWN_POWER_MULT,
+  LOCKDOWN_RADIUS,
+  MOMENTUM_DECAY_PER_SEC,
+  MOMENTUM_GAIN,
+  MOMENTUM_MAX,
+  computePowerBreakdown,
+  groupMomentumMultiplier,
+  lockdownComboMultiplier,
+  teamMomentumBonus,
+  type PowerInputs,
+} from './battleMath';
 import * as THREE from 'three';
 import { applyBuggyPowerVisuals, applyBuggyUpgradeVisuals, type BuggyRig } from './buggyModel';
 import { emitCustomParticle, type DaemonSystemState } from './daemons';
@@ -30,6 +46,8 @@ import {
   type TeamRole,
   type TurretThreatColor,
   type WheelActionMode,
+  type GunnerStationStats,
+  type HealingGarageInfo,
 } from './types';
 import type { ArenaStationVisual, CtfWorldVisuals } from './worldBuilder';
 import {
@@ -38,6 +56,7 @@ import {
   getStationHeatPerVolley,
   getStationPowerScale,
   getStationTargetCount,
+  getStationTurretSlew,
   getStationWeapon,
   getStationWeaponClass,
   getStationWeaponRange,
@@ -65,6 +84,69 @@ const STATION_SIEGE_FIRE_RANGE = 130;
 const STATION_REPAIR_DELAY_SEC = 5;
 export const CHARGE_BASE_SECONDS = 0.8;
 export const MAX_STATION_LEVEL = 10;
+
+/** What charging at each station gives a buggy, for the gunner station readout. */
+const STATION_BONUS_SUMMARY: Partial<Record<StationType, string>> = {
+  heal: 'Repairs hull and parts',
+  upgrade: 'Armory: weapon tier and armour modules',
+  power_proximity: 'Proximity mines and rail lock',
+  power_rocket: 'Rocket damage and reload',
+  power_speed: 'Top speed boost',
+  power_guns: 'Gun damage and fire rate',
+  power_wheels: 'Tyre grip and wheel armour',
+  power_multishot: 'Extra bullets per burst',
+  power_jump: 'Jump thrusters',
+  power_shield: 'Shield cuts incoming damage',
+  power_reload: 'Faster power-weapon cooldown',
+  power_magnet: 'Bullet magnet and lock speed',
+  power_regen: 'Nano repair over time',
+  power_emp: 'EMP hits slow enemies and break locks',
+  power_crit: 'Critical hits on weak zones',
+  power_blast: 'Bigger explosion radius',
+  power_super_titan: 'Super: Titan armour',
+  power_super_hyper: 'Super: Hyper drive speed',
+  power_super_rail: 'Super: Rail cannon range',
+  power_super_nova: 'Super: Nova blast power',
+};
+
+export const GARAGE_SECONDS_PER_LEVEL = 4;
+export const GARAGE_LEVELS_PER_VISIT = 3;
+export const GARAGE_COOLDOWN_SEC = 75;
+
+/** Skills a garage parking spot can raise (every power-station skill except the four supers). */
+export const GARAGE_SKILLS: StationType[] = [
+  'power_guns',
+  'power_shield',
+  'power_speed',
+  'power_rocket',
+  'power_regen',
+  'power_wheels',
+  'power_multishot',
+  'power_jump',
+  'power_reload',
+  'power_magnet',
+  'power_emp',
+  'power_crit',
+  'power_blast',
+  'power_proximity',
+];
+
+/**
+ * The skill a parking spot upgrades next: the chosen one if it isn't maxed, otherwise a random
+ * pick among the weakest skills (lowest level first).
+ */
+export function chooseGarageSkill(
+  levels: Record<string, number>,
+  pick: StationType | 'auto',
+  rand: () => number = Math.random,
+): StationType | null {
+  if (pick !== 'auto' && (levels[pick] ?? 0) < MAX_STATION_LEVEL) return pick;
+  let min = Infinity;
+  for (const k of GARAGE_SKILLS) min = Math.min(min, levels[k] ?? 0);
+  if (min >= MAX_STATION_LEVEL) return null;
+  const weakest = GARAGE_SKILLS.filter((k) => (levels[k] ?? 0) === min);
+  return weakest[Math.floor(rand() * weakest.length) % weakest.length];
+}
 
 export function getStationLevelChargeDuration(nextLevel: number): number {
   return CHARGE_BASE_SECONDS * Math.pow(2, Math.max(0, nextLevel - 1));
@@ -252,7 +334,7 @@ export function getTeamDisplayName(team: TeamId): string {
 
 const toHexCss = (num: number): string => `#${num.toString(16).padStart(6, '0')}`;
 
-export const COMBAT_PROFILES: CombatProfile[] = [
+const FULL_COMBAT_PROFILES: CombatProfile[] = [
   ...ALPHA_ROSTER_SEED.map((s, idx) => ({
     id: idx,
     team: 'alpha' as TeamId,
@@ -292,6 +374,36 @@ export const COMBAT_PROFILES: CombatProfile[] = [
     powerCooldown: 6.6 + (idx % 4) * 0.25,
   })),
 ];
+
+/**
+ * Live roster for the current match. Unit ids double as array indices across the combat and AI
+ * code, so smaller matches renumber the kept profiles contiguously: the player is 0, allies are
+ * 1..n-1 and enemies are n..2n-1.
+ */
+export const COMBAT_PROFILES: CombatProfile[] = FULL_COMBAT_PROFILES.map((p) => ({ ...p }));
+let rosterTeamSize = ALPHA_ROSTER_SEED.length;
+
+export function configureRoster(teamSize: number, bravoSize: number = teamSize): void {
+  const n = Math.max(1, Math.min(ALPHA_ROSTER_SEED.length, Math.round(teamSize)));
+  const nb = Math.max(0, Math.min(ALPHA_ROSTER_SEED.length, Math.round(bravoSize)));
+  rosterTeamSize = n;
+  const alpha = FULL_COMBAT_PROFILES.filter((p) => p.team === 'alpha').slice(0, n);
+  const bravo = FULL_COMBAT_PROFILES.filter((p) => p.team === 'bravo').slice(0, nb);
+  COMBAT_PROFILES.length = 0;
+  [...alpha, ...bravo].forEach((p, idx) => COMBAT_PROFILES.push({ ...p, id: idx }));
+}
+
+export function getRosterTeamSize(): number {
+  return rosterTeamSize;
+}
+
+/** Spawn slot for a unit id: alpha slots 0..5, bravo slots 6..11 regardless of team size. */
+export function getSpawnSlotForUnit(unitId: number): number {
+  const n = rosterTeamSize;
+  if (unitId < n) return unitId;
+  if (unitId < n + ALPHA_ROSTER_SEED.length) return ALPHA_ROSTER_SEED.length + (unitId - n);
+  return unitId;
+}
 
 export function createSupportProfile(nextId: number): CombatProfile {
   const seedIdx = 1 + ((nextId - 1) % (ALPHA_ROSTER_SEED.length - 1));
@@ -421,8 +533,24 @@ export interface CombatUnit {
   wreckRotVelY: number;
   wreckRotVelZ: number;
   wreckSmokeTimer: number;
+  /** Battle momentum (battleMath.ts) and teammate lockdown state */
+  powerRating: number;
+  momentumMult: number;
+  groupAllies: number;
+  groupEnemies: number;
+  groupAllyPower: number;
+  groupEnemyPower: number;
+  lockdownTimer: number;
+  lockdownCombo: number;
   /** Enemy station this AI has been ordered to attack. */
   siegeStationId?: number | null;
+  /** On the garage deck or ramps: cannot shoot or be shot */
+  inSafeZone: boolean;
+  /** Garage parking: spot in use, progress to the next level, levels this visit, cooldown */
+  garageSpot: number | null;
+  garageProgress: number;
+  garageLevelsThisVisit: number;
+  garageCooldown: number;
 }
 
 export interface ArenaStationRuntime {
@@ -460,6 +588,10 @@ export interface ArenaStationRuntime {
   trackTargetId: number | null;
   trackSec: number;
   repairDelay: number; // self-repair pauses for a while after taking damage
+  aiDecodeSec: number; // bot squad double-decode progress
+  /** Recent damage dealt to this station by each attacker, decays over time (retaliation targeting) */
+  attackerHeat: Map<number, number>;
+  aiDecodeTeam: TeamId | null;
 }
 
 interface TracerBolt {
@@ -555,15 +687,21 @@ interface DebrisFragment {
 export interface CombatCallbacks {
   onCrater: (bounds: CraterBounds, scorchHex: number) => void;
   onExplosion: (x: number, y: number, z: number, strength: number, weapon: PowerWeaponType) => void;
-  onGunshot: (isPlayer: boolean, distance: number, tier: number) => void;
-  onRocketLaunch: (isPlayer: boolean, distance: number) => void;
+  onGunshot: (isPlayer: boolean, distance: number, tier: number, x: number, z: number) => void;
+  onRocketLaunch: (isPlayer: boolean, distance: number, x: number, z: number) => void;
   onArmorHit: (isPlayer: boolean, strength: number) => void;
   onPartBreak: (isPlayer: boolean) => void;
   onKill: (killerName: string, victimName: string) => void;
   onHeal?: (isPlayer: boolean) => void;
   onUpgrade?: (isPlayer: boolean, newTier: number) => void;
   onCapture?: (owner: TeamId, stationName: string) => void;
-  onSuperRocket?: (isPlayer: boolean, distance: number) => void;
+  onSuperRocket?: (isPlayer: boolean, distance: number, x: number, z: number) => void;
+  /** a power-station gun fired (weapon family name) */
+  onStationShot?: (x: number, z: number, weaponClass: string) => void;
+  /** an enemy round passed close to the player; closeness 0..1, side = world position of the pass */
+  onBulletFlyby?: (closeness: number, x: number, z: number) => void;
+  /** a round struck rock or metal near the player */
+  onRicochet?: (x: number, z: number) => void;
   onFlagPickup?: (isFriendly: boolean) => void;
   onFlagScore?: (isFriendly: boolean) => void;
   onFlagReset?: () => void;
@@ -870,6 +1008,18 @@ export class CombatSystem {
     this.projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.projScreenMatrix);
     this.hasFrustum = true;
+    this.camX = camera.position.x;
+    this.camY = camera.position.y;
+    this.camZ = camera.position.z;
+  }
+
+  private camX = 0;
+  private camY = 0;
+  private camZ = 0;
+
+  /** Distance from the render camera, used to level-of-detail explosion shells and lights. */
+  private camDist(x: number, y: number, z: number): number {
+    return this.hasFrustum ? Math.hypot(x - this.camX, y - this.camY, z - this.camZ) : 0;
   }
 
   public isPointVisible(x: number, y: number, z: number, radius = 8): boolean {
@@ -1274,7 +1424,7 @@ export class CombatSystem {
   public registerUnits(
     playerVehicle: VehicleState,
     playerRig: BuggyRig,
-    rivals: { vehicle: VehicleState; rig: BuggyRig }[],
+    rivals: { vehicle: VehicleState; rig: BuggyRig; profileId?: number }[],
   ): void {
     // Clear old crew meshes if regenerating terrain
     for (const u of this.units) {
@@ -1285,6 +1435,8 @@ export class CombatSystem {
     this.killFeed = [];
     this.cratersCount = 0;
     this.teamScores = { alpha: 0, bravo: 0 };
+    this.teamMomentum = { alpha: 0, bravo: 0 };
+    this.lockdownCooldown = 0;
     this.winnerTeam = null;
     this.linkedEscortIds.clear();
     this.clearProjectiles();
@@ -1298,7 +1450,10 @@ export class CombatSystem {
     const entries = [
       { profile: COMBAT_PROFILES[0], vehicle: playerVehicle, rig: playerRig },
       ...rivals.map((rv, i) => ({
-        profile: COMBAT_PROFILES[i + 1] ?? COMBAT_PROFILES[1],
+        profile:
+          (rv.profileId !== undefined ? COMBAT_PROFILES.find((p) => p.id === rv.profileId) : undefined) ??
+          COMBAT_PROFILES[i + 1] ??
+          COMBAT_PROFILES[1],
         vehicle: rv.vehicle,
         rig: rv.rig,
       })),
@@ -1390,6 +1545,19 @@ export class CombatSystem {
         wreckRotVelY: 0,
         wreckRotVelZ: 0,
         wreckSmokeTimer: 0,
+        powerRating: 100,
+        momentumMult: 1,
+        groupAllies: 0,
+        groupEnemies: 0,
+        groupAllyPower: 0,
+        groupEnemyPower: 0,
+        lockdownTimer: 0,
+        lockdownCombo: 0,
+        inSafeZone: false,
+        garageSpot: null,
+        garageProgress: 0,
+        garageLevelsThisVisit: 0,
+        garageCooldown: 0,
       });
     }
   }
@@ -1483,6 +1651,19 @@ export class CombatSystem {
       wreckRotVelY: 0,
       wreckRotVelZ: 0,
       wreckSmokeTimer: 0,
+      powerRating: 100,
+      momentumMult: 1,
+      groupAllies: 0,
+      groupEnemies: 0,
+      groupAllyPower: 0,
+      groupEnemyPower: 0,
+      lockdownTimer: 0,
+      lockdownCombo: 0,
+      inSafeZone: false,
+      garageSpot: null,
+      garageProgress: 0,
+      garageLevelsThisVisit: 0,
+      garageCooldown: 0,
     };
     this.units.push(unit);
     return unit;
@@ -1529,6 +1710,9 @@ export class CombatSystem {
       trackTargetId: null,
       trackSec: 0,
       repairDelay: 0,
+      aiDecodeSec: 0,
+      attackerHeat: new Map<number, number>(),
+      aiDecodeTeam: null,
     }));
   }
 
@@ -1663,12 +1847,487 @@ export class CombatSystem {
   /** Adds team points and ends the match at the target score, whatever the points were for. */
   private awardPoints(team: TeamId, points: number): void {
     if (this.winnerTeam) return;
+    const gain =
+      points >= FLAG_CAPTURE_POINTS ? MOMENTUM_GAIN.flag : points >= 2 ? MOMENTUM_GAIN.station : MOMENTUM_GAIN.kill;
+    this.addMomentum(team, gain);
     this.teamScores[team] = Math.min(TEAM_TARGET_SCORE, this.teamScores[team] + points);
     if (this.teamScores[team] >= TEAM_TARGET_SCORE) {
       this.winnerTeam = team;
       this.statusBanner = team === 'alpha' ? 'TEAM AIM WINS (100 PTS)!' : 'TEAM FAME WINS (100 PTS)!';
       this.statusBannerTimer = 9.0;
     }
+  }
+
+  private stationShotRotor = 0;
+  private safeZoneTest: ((x: number, y: number, z: number) => boolean) | null = null;
+  private garageInfo: HealingGarageInfo | null = null;
+  /** Skill the player wants from garage parking spots: a station type, or auto (weakest first) */
+  public playerGaragePick: StationType | 'auto' = 'auto';
+  /** Simple drive mode: no guns, rockets or station turrets */
+  public weaponsDisabled = false;
+  /** Free-drive mode: no weapons, turrets, stations, flags or garage upgrades. */
+  public driveMode = false;
+
+  public setDriveMode(on: boolean): void {
+    this.driveMode = on;
+    this.weaponsDisabled = on;
+    for (const u of this.units) u.rig.turretYawPivot.visible = !on;
+    const cv = this.ctfVisuals;
+    if (cv) {
+      for (const g of [cv.alphaBarGroup, cv.bravoBarGroup, cv.alphaFieldPad, cv.bravoFieldPad]) g.visible = !on;
+      for (const f of [cv.alphaFlag, cv.bravoFlag, cv.alphaFieldFlag, cv.bravoFieldFlag]) f.group.visible = !on;
+      cv.alphaFieldHalo.visible = !on;
+      cv.bravoFieldHalo.visible = !on;
+    }
+  }
+
+  public setSafeZoneTest(fn: ((x: number, y: number, z: number) => boolean) | null): void {
+    this.safeZoneTest = fn;
+  }
+
+  public setGarageInfo(g: HealingGarageInfo | null): void {
+    this.garageInfo = g;
+    for (const u of this.units) {
+      u.garageSpot = null;
+      u.garageProgress = 0;
+      u.garageLevelsThisVisit = 0;
+    }
+  }
+
+  public getGarageSpotCount(): number {
+    return this.garageInfo?.parkingSpots?.length ?? 0;
+  }
+
+  /** Who holds each parking spot (unit id or null), for the AI and the HUD. */
+  public getGarageSpotHolders(): Array<number | null> {
+    const spots = this.garageInfo?.parkingSpots ?? [];
+    return spots.map((_, i) => this.units.find((u) => u.alive && u.garageSpot === i)?.profile.id ?? null);
+  }
+
+  /**
+   * Garage parking spots. A buggy that stops in a free spot on the deck gets one skill level
+   * every few seconds, up to GARAGE_LEVELS_PER_VISIT, then that buggy rests for a cooldown
+   * before spots will upgrade it again. The skill is the player's pick, or for "auto" (and for
+   * every bot) a random choice among the weakest skills. Anyone on the deck is also repaired.
+   */
+  private stepGarageParking(dt: number): void {
+    const g = this.garageInfo;
+    const spots = g?.parkingSpots ?? [];
+    for (const u of this.units) {
+      if (u.garageCooldown > 0) u.garageCooldown = Math.max(0, u.garageCooldown - dt);
+      if (!u.alive || !g) {
+        u.garageSpot = null;
+        continue;
+      }
+      const onDeck = u.inSafeZone && Math.abs(u.vehicle.posY - g.deckY) < 4 && u.vehicle.posZ >= g.bayStartZ && u.vehicle.posZ <= g.terraceEndZ;
+      if (onDeck && u.profile.id !== 0) {
+        // The engine repairs the player on the deck; bots are repaired here
+        if (u.hp < u.maxHp) {
+          u.hp = Math.min(u.maxHp, u.hp + 60 * dt);
+          u.parts.hull = Math.round((u.hp / u.maxHp) * 100);
+        }
+        for (const k of ['engine', 'turret', 'hood', 'wheels', 'leftSide', 'rightSide'] as const) {
+          u.parts[k] = Math.min(100, u.parts[k] + 40 * dt);
+        }
+      }
+      if (!onDeck) {
+        if (u.garageSpot !== null) {
+          // Leaving ends the visit
+          u.garageSpot = null;
+          if (u.garageLevelsThisVisit > 0) u.garageCooldown = GARAGE_COOLDOWN_SEC;
+          u.garageLevelsThisVisit = 0;
+        }
+        u.garageProgress = 0;
+        continue;
+      }
+      let spotIdx: number | null = null;
+      for (let i = 0; i < spots.length; i++) {
+        if (Math.hypot(u.vehicle.posX - spots[i].x, u.vehicle.posZ - spots[i].z) < 3.4) {
+          spotIdx = i;
+          break;
+        }
+      }
+      const taken = spotIdx !== null && this.units.some((o) => o !== u && o.alive && o.garageSpot === spotIdx);
+      if (spotIdx === null || taken || u.vehicle.speedAbs > 2.6) {
+        if (u.garageSpot !== null && u.garageSpot !== spotIdx) u.garageProgress = 0;
+        u.garageSpot = spotIdx !== null && !taken ? spotIdx : null;
+        continue;
+      }
+      u.garageSpot = spotIdx;
+      if (u.garageCooldown > 0 || u.garageLevelsThisVisit >= GARAGE_LEVELS_PER_VISIT) continue;
+      u.garageProgress += dt;
+      if (u.garageProgress < GARAGE_SECONDS_PER_LEVEL) continue;
+      u.garageProgress = 0;
+      const pick = u.profile.id === 0 ? this.playerGaragePick : 'auto';
+      const key = chooseGarageSkill(u.stationLevels as unknown as Record<string, number>, pick);
+      if (!key) {
+        u.garageLevelsThisVisit = GARAGE_LEVELS_PER_VISIT;
+        continue;
+      }
+      const lvKey = key as keyof typeof u.stationLevels;
+      const next = Math.min(MAX_STATION_LEVEL, (u.stationLevels[lvKey] ?? 0) + 1);
+      u.stationLevels[lvKey] = next;
+      const res = this.applyStationUpgradeLevel(u, lvKey, next);
+      u.garageLevelsThisVisit++;
+      if (u.garageLevelsThisVisit >= GARAGE_LEVELS_PER_VISIT) u.garageCooldown = GARAGE_COOLDOWN_SEC;
+      if (u.profile.id === 0) {
+        this.statusBanner = `GARAGE SPOT ${spotIdx + 1} · ${res.label}`;
+        this.statusBannerTimer = 2.4;
+      }
+    }
+  }
+
+  public getPlayerGarageState(): {
+    inSafeZone: boolean;
+    onDeck: boolean;
+    spot: number | null;
+    progressPct: number;
+    levelsThisVisit: number;
+    maxPerVisit: number;
+    cooldownSec: number;
+    pick: StationType | 'auto';
+    nextSkill: StationType | null;
+    spotsFree: number;
+    spotsTotal: number;
+  } {
+    const u = this.units[0];
+    const holders = this.getGarageSpotHolders();
+    return {
+      inSafeZone: Boolean(u?.inSafeZone),
+      onDeck: Boolean(u?.inSafeZone && this.garageInfo && Math.abs(u.vehicle.posY - this.garageInfo.deckY) < 4),
+      spot: u?.garageSpot ?? null,
+      progressPct: Math.round(((u?.garageProgress ?? 0) / GARAGE_SECONDS_PER_LEVEL) * 100),
+      levelsThisVisit: u?.garageLevelsThisVisit ?? 0,
+      maxPerVisit: GARAGE_LEVELS_PER_VISIT,
+      cooldownSec: Math.ceil(u?.garageCooldown ?? 0),
+      pick: this.playerGaragePick,
+      nextSkill: u ? chooseGarageSkill(u.stationLevels as unknown as Record<string, number>, this.playerGaragePick, () => 0) : null,
+      spotsFree: holders.filter((h) => h === null).length,
+      spotsTotal: holders.length,
+    };
+  }
+  public teamMomentum: Record<TeamId, number> = { alpha: 0, bravo: 0 };
+  private lockdownCooldown = 0;
+
+  private addMomentum(team: TeamId, amount: number): void {
+    this.teamMomentum[team] = Math.min(MOMENTUM_MAX, this.teamMomentum[team] + amount);
+  }
+
+  /**
+   * Teammate lockdown: allied bots near the player stop, brace and fight at 3x damage and 3x
+   * systems (incoming damage cut to a third, triple regeneration) for a few seconds. Locked
+   * teammates close together stack the group combo, and the player joins the combo while in
+   * Full Stop Lock beside them.
+   */
+  public triggerTeamLockdown(): { locked: number; cooldown: number } {
+    const player = this.units[0];
+    if (!player || this.lockdownCooldown > 0) return { locked: 0, cooldown: this.lockdownCooldown };
+    let locked = 0;
+    for (const u of this.units) {
+      if (u.profile.id === 0 || !u.alive || u.profile.team !== player.profile.team) continue;
+      const d = Math.hypot(u.vehicle.posX - player.vehicle.posX, u.vehicle.posZ - player.vehicle.posZ);
+      if (d > LOCKDOWN_RADIUS) continue;
+      u.lockdownTimer = LOCKDOWN_DURATION;
+      locked++;
+    }
+    if (locked > 0) {
+      this.lockdownCooldown = LOCKDOWN_COOLDOWN;
+      this.statusBanner = `SQUAD LOCKDOWN · ${locked} LOCKED · 3x DAMAGE & SYSTEMS`;
+      this.statusBannerTimer = 2.8;
+    } else {
+      this.statusBanner = `LOCKDOWN · NO TEAMMATES WITHIN ${LOCKDOWN_RADIUS} M`;
+      this.statusBannerTimer = 2.2;
+    }
+    return { locked, cooldown: this.lockdownCooldown };
+  }
+
+  public getLockdownCooldown(): number {
+    return this.lockdownCooldown;
+  }
+
+  /** Power ratings, group odds, momentum decay, lockdown timers and combo, once per tick. */
+  private updateBattleMomentum(dt: number): void {
+    this.teamMomentum.alpha = Math.max(0, this.teamMomentum.alpha - MOMENTUM_DECAY_PER_SEC * dt);
+    this.teamMomentum.bravo = Math.max(0, this.teamMomentum.bravo - MOMENTUM_DECAY_PER_SEC * dt);
+    this.lockdownCooldown = Math.max(0, this.lockdownCooldown - dt);
+    const units = this.units;
+    for (const u of units) {
+      u.powerRating = u.alive ? computePowerBreakdown(u as unknown as PowerInputs).rating : 0;
+      if (u.lockdownTimer > 0) {
+        u.lockdownTimer = u.alive ? Math.max(0, u.lockdownTimer - dt) : 0;
+      }
+    }
+    const r2 = ENGAGEMENT_RADIUS * ENGAGEMENT_RADIUS;
+    const c2 = LOCKDOWN_COMBO_RADIUS * LOCKDOWN_COMBO_RADIUS;
+    const playerLocked = this.playerFullStopLock;
+    const isLocked = (o: CombatUnit) => o.lockdownTimer > 0 || (o.profile.id === 0 && playerLocked);
+    for (const u of units) {
+      if (!u.alive) {
+        u.momentumMult = 1;
+        u.groupAllies = 0;
+        u.groupEnemies = 0;
+        u.groupAllyPower = 0;
+        u.groupEnemyPower = 0;
+        u.lockdownCombo = 0;
+        continue;
+      }
+      let ap = 0;
+      let ep = 0;
+      let an = 0;
+      let en = 0;
+      let combo = 0;
+      const uLocked = isLocked(u);
+      for (const o of units) {
+        if (!o.alive) continue;
+        const dx = o.vehicle.posX - u.vehicle.posX;
+        const dz = o.vehicle.posZ - u.vehicle.posZ;
+        const d2 = dx * dx + dz * dz;
+        if (o.profile.team === u.profile.team) {
+          if (d2 <= r2) {
+            ap += o.powerRating;
+            an++;
+          }
+          if (o !== u && uLocked && d2 <= c2 && isLocked(o)) combo++;
+        } else if (d2 <= r2) {
+          ep += o.powerRating;
+          en++;
+        }
+      }
+      u.groupAllies = an;
+      u.groupEnemies = en;
+      u.groupAllyPower = ap;
+      u.groupEnemyPower = ep;
+      u.momentumMult = groupMomentumMultiplier(ap, ep);
+      u.lockdownCombo = uLocked ? combo : 0;
+      // Lockdown triples systems: regeneration runs at three times a strong base rate
+      if (u.lockdownTimer > 0 && u.hp < u.maxHp) {
+        u.hp = Math.min(u.maxHp, u.hp + (4 + u.regenLevel * 1.6) * (LOCKDOWN_POWER_MULT - 1) * dt);
+        u.parts.hull = Math.round((u.hp / u.maxHp) * 100);
+      }
+    }
+  }
+
+  /** Outgoing damage multiplier from group odds, team momentum and the lockdown combo. */
+  public getAttackMultiplier(u: CombatUnit): number {
+    const combo = lockdownComboMultiplier(u.lockdownCombo);
+    const lock = u.lockdownTimer > 0 ? LOCKDOWN_POWER_MULT * combo : u.lockdownCombo > 0 ? combo : 1;
+    return u.momentumMult * teamMomentumBonus(this.teamMomentum[u.profile.team]) * lock;
+  }
+
+  public getLockdownCooldownMax(): number {
+    return LOCKDOWN_COOLDOWN;
+  }
+
+
+  /** Everything worth knowing about one station, for the gunner sight's station readout. */
+  public getStationFullStats(stationId: number, fromX: number, fromZ: number): Omit<GunnerStationStats, 'screenX' | 'screenY'> | null {
+    const st = this.stations.find((s) => s.id === stationId);
+    if (!st) return null;
+    const weapon = getStationWeapon(st.type);
+    const lv = Math.max(1, st.turretLevel);
+    return {
+      id: st.id,
+      name: st.name,
+      type: st.type,
+      owner: st.owner,
+      rangeM: Math.round(Math.hypot(st.x - fromX, st.z - fromZ)),
+      structureHp: Math.round(st.structureHp),
+      maxStructureHp: Math.round(st.maxStructureHp),
+      turretLevel: st.turretLevel,
+      turretCount: Math.min(st.visual?.defenseTurrets.length ?? 10, st.turretLevel),
+      weaponName: weapon.label,
+      weaponRangeM: Math.round(getStationWeaponRange(st.type, lv)),
+      damagePerShot: Math.round(weapon.damage * getStationPowerScale(lv)),
+      shotsPerVolley: weapon.projectiles * getStationTargetCount(lv),
+      heatPct: Math.round(st.weaponHeat * 100),
+      overheated: st.overheatTimer > 0,
+      threat: st.threatLevel,
+      shotsFired: st.shotsFired,
+      hitsLanded: st.hitsLanded,
+      accuracyPct: st.shotsFired > 0 ? Math.round((st.hitsLanded / st.shotsFired) * 100) : 0,
+      damageDealt: Math.round(st.damageDealt),
+      damageTaken: Math.round(st.damageTaken),
+      kills: st.kills,
+      activeLocks: st.activeLocks,
+      lastTarget: st.lastTargetName,
+      captureProgress: Math.round(st.captureProgress * 100),
+      contested: st.contested,
+      siegeAllies: st.siegeAllies,
+      decodeDisabledSec: Math.ceil(st.decodedDisableTimer),
+      cooldownPct: st.maxCooldown > 0 ? Math.round((st.cooldown / st.maxCooldown) * 100) : 0,
+      shieldedSolo: false,
+      bonusSummary: STATION_BONUS_SUMMARY[st.type] ?? '',
+    };
+  }
+
+  /** Station positions for the gunner sight to test against. */
+  public getStationCenters(): Array<{ id: number; x: number; y: number; z: number; radius: number }> {
+    return this.stations.map((s) => ({ id: s.id, x: s.x, y: s.y, z: s.z, radius: s.radius }));
+  }
+
+
+  /**
+   * Applies one station level to a buggy (the stat, its module art and the readout label).
+   * Shared by station charging and the garage's automatic parking-spot upgrades.
+   */
+  private applyStationUpgradeLevel(
+    unit: CombatUnit,
+    stKey: StationType,
+    nextLevel: number,
+  ): { label: string; pR: number; pG: number; pB: number; upgradedPart: string; partTier: number } {
+    let label = '';
+    let pR = 0.2, pG = 0.85, pB = 1.0;
+    let upgradedPart = '';
+    let partTier = nextLevel;
+
+            if (stKey === 'power_proximity') {
+              unit.gunnerBoostPct = nextLevel * 4;
+              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
+              partTier = unit.moduleLevels.gunner;
+              upgradedPart = 'GUNNER MODULE';
+              label = `PROXIMITY LV ${nextLevel}/10 (+${unit.gunnerBoostPct}%)`;
+              pR = 0.15; pG = 0.86; pB = 1.0;
+            } else if (stKey === 'power_rocket') {
+              unit.rocketBoostPct = nextLevel * 4;
+              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
+              partTier = unit.moduleLevels.front;
+              upgradedPart = 'FRONT NOSE';
+              label = `ROCKETS LV ${nextLevel}/10 (+${unit.rocketBoostPct}%)`;
+              pR = 1.0; pG = 0.36; pB = 0.14;
+            } else if (stKey === 'power_speed') {
+              unit.speedBoostPct = nextLevel * 4;
+              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
+              partTier = unit.moduleLevels.sides;
+              upgradedPart = 'SIDE PODS';
+              label = `SPEED LV ${nextLevel}/10 (+${unit.speedBoostPct}%)`;
+              pR = 0.78; pG = 1.0; pB = 0.2;
+            } else if (stKey === 'power_guns') {
+              unit.gunsLevel = nextLevel;
+              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
+              partTier = unit.gunsLevel;
+              upgradedPart = 'GUN ARRAY';
+              label = `GUNS LV ${nextLevel}/10 (+${nextLevel * 14}% CAL)`;
+              pR = 1.0; pG = 0.22; pB = 0.44;
+            } else if (stKey === 'power_wheels') {
+              unit.wheelsLevel = nextLevel;
+              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
+              partTier = unit.wheelsLevel;
+              upgradedPart = 'WHEEL SYSTEM';
+              label = `WHEELS LV ${nextLevel}/10 (+${Math.round(nextLevel * 7.5)}% GRIP)`;
+              pR = 0.08; pG = 0.94; pB = 0.82;
+            } else if (stKey === 'power_multishot') {
+              unit.multishotLevel = nextLevel;
+              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
+              partTier = unit.multishotLevel;
+              upgradedPart = 'SALVO SPLITTER';
+              const shotCnt = 1 + Math.min(4, Math.floor((nextLevel + 1) / 2));
+              label = `MULTISHOT LV ${nextLevel}/10 (×${shotCnt} SHOTS)`;
+              pR = 0.85; pG = 0.28; pB = 0.95;
+            } else if (stKey === 'power_jump') {
+              unit.jumpLevel = nextLevel;
+              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
+              partTier = unit.jumpLevel;
+              upgradedPart = 'JUMP THRUSTERS';
+              label = `JUMP LV ${nextLevel}/10 (+${Math.round(nextLevel * 14.5)}% THRUST)`;
+              pR = 0.22; pG = 0.78; pB = 1.0;
+            } else if (stKey === 'power_shield') {
+              unit.shieldLevel = nextLevel;
+              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
+              partTier = unit.shieldLevel;
+              upgradedPart = 'SHIELD ARRAY';
+              label = `SHIELD LV ${nextLevel}/10 (-${Math.round(nextLevel * 4.5)}% DMG)`;
+              pR = 0.3; pG = 0.62; pB = 1.0;
+            } else if (stKey === 'power_reload') {
+              unit.reloadLevel = nextLevel;
+              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
+              partTier = unit.reloadLevel;
+              upgradedPart = 'OVERCLOCK BAY';
+              label = `OVERCLOCK LV ${nextLevel}/10 (+${nextLevel * 8}% CD)`;
+              pR = 1.0; pG = 0.55; pB = 0.14;
+            } else if (stKey === 'power_magnet') {
+              unit.magnetLevel = nextLevel;
+              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
+              partTier = unit.magnetLevel;
+              upgradedPart = 'MAGNET CORE';
+              label = `MAGNET LV ${nextLevel}/10 (+${nextLevel * 12}% HOMING)`;
+              pR = 0.68; pG = 0.35; pB = 1.0;
+            } else if (stKey === 'power_regen') {
+              unit.regenLevel = nextLevel;
+              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
+              partTier = unit.regenLevel;
+              upgradedPart = 'NANO REPAIR';
+              label = `REGEN LV ${nextLevel}/10 (+${(nextLevel * 1.6).toFixed(1)} HP/S)`;
+              pR = 0.2; pG = 0.96; pB = 0.52;
+            } else if (stKey === 'power_emp') {
+              unit.empLevel = nextLevel;
+              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
+              partTier = unit.empLevel;
+              upgradedPart = 'EMP COIL';
+              label = `EMP LV ${nextLevel}/10 (+${nextLevel * 4}% DISRUPT)`;
+              pR = 0.5; pG = 0.55; pB = 0.98;
+            } else if (stKey === 'power_crit') {
+              unit.critLevel = nextLevel;
+              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
+              partTier = unit.critLevel;
+              upgradedPart = 'OPTICS BAY';
+              label = `OPTICS LV ${nextLevel}/10 (+${nextLevel * 6}% CRIT)`;
+              pR = 1.0; pG = 0.94; pB = 0.52;
+            } else if (stKey === 'power_blast') {
+              unit.blastLevel = nextLevel;
+              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
+              partTier = unit.blastLevel;
+              upgradedPart = 'BLAST CORE';
+              label = `BLAST LV ${nextLevel}/10 (+${nextLevel * 10}% RAD)`;
+              pR = 0.98; pG = 0.44; pB = 0.42;
+            } else if (stKey === 'power_super_titan') {
+              unit.superTitanLevel = nextLevel;
+              unit.maxHp = 400 + nextLevel * 45;
+              unit.hp = Math.min(unit.maxHp, unit.hp + 45);
+              unit.parts.hull = Math.round((unit.hp / unit.maxHp) * 100);
+              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
+              partTier = nextLevel;
+              upgradedPart = 'SUPER TITAN CORE';
+              label = `TITAN LV ${nextLevel}/10 (+${nextLevel * 45} HP / -${Math.round(nextLevel * 3.5)}% DMG)`;
+              pR = 1.0; pG = 0.92; pB = 0.64;
+            } else if (stKey === 'power_super_hyper') {
+              unit.superHyperLevel = nextLevel;
+              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
+              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
+              partTier = nextLevel;
+              upgradedPart = 'SUPER HYPER DRIVE';
+              label = `HYPER LV ${nextLevel}/10 (+${nextLevel * 8}% SPD / +${nextLevel * 20}% JMP)`;
+              pR = 0.0; pG = 1.0; pB = 0.88;
+            } else if (stKey === 'power_super_rail') {
+              unit.superRailLevel = nextLevel;
+              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
+              partTier = nextLevel;
+              upgradedPart = 'SUPER RAIL CANNON';
+              label = `RAIL LV ${nextLevel}/10 (+${nextLevel * 18}% DMG)`;
+              pR = 1.0; pG = 0.16; pB = 0.83;
+            } else if (stKey === 'power_super_nova') {
+              unit.superNovaLevel = nextLevel;
+              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
+              partTier = nextLevel;
+              upgradedPart = 'SUPER NOVA REACTOR';
+              label = `NOVA LV ${nextLevel}/10 (+${nextLevel * 18}% RKT / +${nextLevel * 12}% RAD)`;
+              pR = 1.0; pG = 0.68; pB = 0.0;
+            } else {
+              // Armory advances weapon tier & progressively upgrades Rear Shell & Canopy Top modules (1..10)
+              unit.weaponTier = Math.min(3, 1 + Math.floor(nextLevel / 3));
+              unit.powerCooldown = 0;
+              if (unit.moduleLevels.back <= unit.moduleLevels.top) {
+                unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, unit.moduleLevels.back + 1);
+                partTier = unit.moduleLevels.back;
+                upgradedPart = 'REAR SHELL';
+              } else {
+                unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, unit.moduleLevels.top + 1);
+                partTier = unit.moduleLevels.top;
+                upgradedPart = 'CANOPY TOP';
+              }
+              label = `ARMORY LV ${nextLevel}/10 · MK ${unit.weaponTier === 3 ? 'III' : unit.weaponTier === 2 ? 'II' : 'I'}`;
+              pR = 1.0; pG = 0.78; pB = 0.2;
+            }
+    return { label, pR, pG, pB, upgradedPart, partTier };
   }
 
   /** Shows a banner unless it would hide the match result. */
@@ -1687,6 +2346,8 @@ export class CombatSystem {
 
   public resetMatch(respawnAll: (unit: CombatUnit) => void): void {
     this.teamScores = { alpha: 0, bravo: 0 };
+    this.teamMomentum = { alpha: 0, bravo: 0 };
+    this.lockdownCooldown = 0;
     this.winnerTeam = null;
     this.linkedEscortIds.clear();
     this.clearProjectiles();
@@ -1947,6 +2608,10 @@ export class CombatSystem {
   ): boolean {
     const player = this.units[0];
     if (!player || !player.alive) return false;
+    if (player.inSafeZone || this.weaponsDisabled) {
+      this.setBanner(this.weaponsDisabled ? 'WEAPONS OFF IN DRIVE MODE' : 'NO-FIRE ZONE · GARAGE', 1.6);
+      return false;
+    }
     if (player.nukeUsed || this.nukePhase === 'spent') {
       this.statusBanner = 'NUKE SPENT — 1 PER VEHICLE LIFETIME';
       this.statusBannerTimer = 2.4;
@@ -2545,6 +3210,10 @@ export class CombatSystem {
     if (!player || !player.alive || player.powerCooldown > 0 || player.crew[1].state !== 'inside') {
       return false;
     }
+    if (player.inSafeZone || this.weaponsDisabled) {
+      this.setBanner(this.weaponsDisabled ? 'WEAPONS OFF IN DRIVE MODE' : 'NO-FIRE ZONE · GARAGE', 1.6);
+      return false;
+    }
     if (player.lockTargetId !== null && player.lockProgress < 0.99 && player.lockQueuedWeapon !== 'power') {
       player.lockQueuedWeapon = 'power';
       this.statusBanner = `LOCKING ON (${Math.round(player.lockProgress * 100)}%)`;
@@ -2559,6 +3228,10 @@ export class CombatSystem {
   public triggerPlayerSuperRocket(daemons: DaemonSystemState, terrain: TerrainData, callbacks: CombatCallbacks): boolean {
     const player = this.units[0];
     if (!player || !player.alive || player.superRocketCooldown > 0 || player.crew[1].state !== 'inside') {
+      return false;
+    }
+    if (player.inSafeZone || this.weaponsDisabled) {
+      this.setBanner(this.weaponsDisabled ? 'WEAPONS OFF IN DRIVE MODE' : 'NO-FIRE ZONE · GARAGE', 1.6);
       return false;
     }
     if (player.lockTargetId !== null && player.lockProgress < 0.99 && player.lockQueuedWeapon !== 'super') {
@@ -2634,13 +3307,14 @@ export class CombatSystem {
   }
 
   private pickBestTarget(unit: CombatUnit): CombatUnit | null {
+    if (unit.inSafeZone || this.weaponsDisabled) return null;
     // Threat-weighted scoring: proximity, line of sight, team focus fire, flag carriers, weak foes, sticky lock.
     // Re-evaluated a few times a second, which also stops turrets flickering between targets.
     const cached = this.targetCache.get(unit.profile.id);
     if (cached && cached.until > this.flagWaveTime) {
       if (cached.targetId === null) return null;
       const current = this.units[cached.targetId];
-      if (current?.alive) return current;
+      if (current?.alive && !current.inSafeZone) return current;
     }
     const maxRange = 185 * (1 + unit.gunnerBoostPct / 100);
     const turretWorldYaw = wrapAngle(unit.vehicle.yaw + unit.turretYaw);
@@ -2648,7 +3322,7 @@ export class CombatSystem {
     let bestScore = -Infinity;
     for (const other of this.units) {
       if (other.profile.id === unit.profile.id || !other.alive) continue;
-      if (other.profile.team === unit.profile.team) continue;
+      if (other.profile.team === unit.profile.team || other.inSafeZone) continue;
       const dx = other.vehicle.posX - unit.vehicle.posX;
       const dz = other.vehicle.posZ - unit.vehicle.posZ;
       const d = Math.hypot(dx, dz);
@@ -2773,6 +3447,7 @@ export class CombatSystem {
     callbacks: CombatCallbacks,
     playerDist: number,
   ): void {
+    if (unit.inSafeZone || this.weaponsDisabled) return;
     unit.rig.muzzlePoint.getWorldPosition(_vA);
     // World aim direction from turret pitch pivot +Z
     _vB.set(0, 0, 1);
@@ -2925,8 +3600,8 @@ export class CombatSystem {
       }
     }
 
-    if (playerDist < 150) {
-      callbacks.onGunshot(unit.profile.id === 0, playerDist, unit.weaponTier);
+    if (playerDist < 420) {
+      callbacks.onGunshot(unit.profile.id === 0, playerDist, unit.weaponTier, unit.vehicle.posX, unit.vehicle.posZ);
     }
   }
 
@@ -2937,6 +3612,7 @@ export class CombatSystem {
     callbacks: CombatCallbacks,
     isSuper = false,
   ): void {
+    if (unit.inSafeZone || this.weaponsDisabled) return;
     unit.rig.rocketPodPoint.getWorldPosition(_vA);
     unit.rig.turretPitchPivot.getWorldQuaternion(_quatA);
     _vB.set(0, isSuper ? 0.14 : 0.08, 1).applyQuaternion(_quatA).normalize();
@@ -3069,9 +3745,9 @@ export class CombatSystem {
     const player = this.units[0];
     const dist = player ? Math.hypot(unit.vehicle.posX - player.vehicle.posX, unit.vehicle.posZ - player.vehicle.posZ) : 0;
     if (isSuper && callbacks.onSuperRocket) {
-      callbacks.onSuperRocket(unit.profile.id === 0, dist);
+      callbacks.onSuperRocket(unit.profile.id === 0, dist, unit.vehicle.posX, unit.vehicle.posZ);
     } else {
-      callbacks.onRocketLaunch(unit.profile.id === 0, dist);
+      callbacks.onRocketLaunch(unit.profile.id === 0, dist, unit.vehicle.posX, unit.vehicle.posZ);
     }
   }
 
@@ -3148,7 +3824,10 @@ export class CombatSystem {
     // 2. Skip purely visual explosion shells, dynamic light, particles & debris when completely off-screen!
     const blastVisible = this.isPointVisible(x, impactY, z, radius * 1.65);
     if (blastVisible) {
-      const slot = this.explosions.find((e) => !e.active);
+      // Far-away blasts skip the four big additive shells (pure fill-rate cost at that size on screen)
+      // and keep only the GPU particle burst; the flash light is reserved for nearby blasts.
+      const camD = this.camDist(x, impactY, z);
+      const slot = camD < 300 + radius * 6 ? this.explosions.find((e) => !e.active) : undefined;
       if (slot) {
         slot.active = true;
         slot.weapon = weapon;
@@ -3177,7 +3856,8 @@ export class CombatSystem {
           slot.flashLight.color.setHex(
             weapon === 'emp' ? 0x66e0ff : weapon === 'acid' ? 0x9eff33 : 0xff8824,
           );
-          slot.flashLight.intensity = 135;
+          slot.flashLight.userData.lit = camD < 190;
+          slot.flashLight.intensity = camD < 190 ? 135 : 0;
         }
         slot.group.visible = true;
       }
@@ -3546,6 +4226,7 @@ export class CombatSystem {
     if (st.owner === 'neutral' || rawDmg <= 0) return;
     const attacker = this.units[attackerId];
     if (!attacker || attacker.profile.team === st.owner) return;
+    st.attackerHeat.set(attackerId, (st.attackerHeat.get(attackerId) ?? 0) + rawDmg);
 
     // Count attacking teammates near the station superstructure (within 125m)
     let allySiegeCount = 0;
@@ -3620,6 +4301,7 @@ export class CombatSystem {
   ): void {
     if (!unit.alive || amount <= 0) return;
     if (unit.profile.id === 0 && this.playerProtected) return;
+    if (unit.inSafeZone) return; // the garage is a no-fire zone for everyone
 
     // 4v4 CTF RULE: If a player/bot carrying the flag gets hit by ANY enemy attack,
     // they INSTANTLY EXPLODE and the flag returns straight back to the center pedestal!
@@ -3682,8 +4364,12 @@ export class CombatSystem {
       isEnemyHit && attackerId >= 0 && attackerUnit
         ? this.getUnitMagnifier(attackerId).multiplier
         : 1.0;
+    const battleMult = isEnemyHit && attackerUnit ? this.getAttackMultiplier(attackerUnit) : 1.0;
+    const lockdownArmor = unit.lockdownTimer > 0 ? 1 / LOCKDOWN_POWER_MULT : 1.0;
     const effectiveDmg =
       amount *
+      battleMult *
+      lockdownArmor *
       fullStopPowerMult *
       magMult *
       armorZone.mult *
@@ -4123,6 +4809,13 @@ export class CombatSystem {
   ): void {
     this.lastTerrainRef = terrain;
     const player = this.units[0];
+    for (const u of this.units) {
+      u.inSafeZone = Boolean(u.alive && this.safeZoneTest?.(u.vehicle.posX, u.vehicle.posY, u.vehicle.posZ));
+    }
+    if (!this.driveMode) {
+      this.stepGarageParking(dt);
+      this.updateBattleMomentum(dt);
+    }
 
     if (this.soloSiegeWarnTimer > 0) {
       this.soloSiegeWarnTimer = Math.max(0, this.soloSiegeWarnTimer - dt);
@@ -4131,6 +4824,8 @@ export class CombatSystem {
       this.statusBannerTimer = Math.max(0, this.statusBannerTimer - dt);
       if (this.statusBannerTimer <= 0) this.statusBanner = null;
     }
+    // Free drive: nothing to shoot, capture or score
+    if (this.driveMode) return;
 
     // Clear per-tick charging label before checking stations
     const chargingUnits = new Set<number>();
@@ -4153,6 +4848,41 @@ export class CombatSystem {
         }
       }
       st.contested = alphaCount > 0 && bravoCount > 0;
+
+      // Bot squads decode enemy stations too: two or more bots of one team on an enemy-owned
+      // pad with no defenders on it run the same 3-second double decode the player can.
+      // (The player's own decode is handled in the charging loop below.)
+      const playerOnPad =
+        player?.alive && Math.hypot(player.vehicle.posX - st.x, player.vehicle.posZ - st.z) <= st.radius;
+      if (st.owner !== 'neutral' && st.decodedDisableTimer <= 0 && !playerOnPad) {
+        const attackers = st.owner === 'alpha' ? bravoCount : alphaCount;
+        const defenders = st.owner === 'alpha' ? alphaCount : bravoCount;
+        const attackTeam: TeamId = st.owner === 'alpha' ? 'bravo' : 'alpha';
+        if (attackers >= 2 && defenders === 0) {
+          if (st.aiDecodeTeam !== attackTeam) {
+            st.aiDecodeTeam = attackTeam;
+            st.aiDecodeSec = 0;
+          }
+          st.aiDecodeSec += dt;
+          if (st.aiDecodeSec >= DOUBLE_DECODE_SECONDS) {
+            this.deactivateStationToNeutral(st, DECODED_NEUTRAL_LOCK_SECONDS);
+            this.awardPoints(attackTeam, 2);
+            this.announce(
+              `${getTeamDisplayName(attackTeam)} SQUAD DECODED ${st.name.toUpperCase()} — NEUTRAL 30s · GUNS OFF (+2 PTS)`,
+              3.6,
+            );
+            st.aiDecodeSec = 0;
+            st.aiDecodeTeam = null;
+          }
+        } else {
+          st.aiDecodeSec = Math.max(0, st.aiDecodeSec - dt * 2);
+          if (st.aiDecodeSec <= 0) st.aiDecodeTeam = null;
+        }
+      } else {
+        st.aiDecodeSec = 0;
+        st.aiDecodeTeam = null;
+      }
+
       if (st.decodedDisableTimer > 0) {
         st.owner = 'neutral';
         st.captureProgress = 0;
@@ -4165,11 +4895,13 @@ export class CombatSystem {
           this.statusBanner = `AIM SECURED ${st.name.toUpperCase()}`;
           this.statusBannerTimer = 2.8;
           callbacks.onCapture?.('alpha', st.name);
+          this.addMomentum('alpha', MOMENTUM_GAIN.station);
         } else if (st.captureProgress <= -0.99 && st.owner !== 'bravo') {
           st.owner = 'bravo';
           this.statusBanner = `FAME SECURED ${st.name.toUpperCase()}`;
           this.statusBannerTimer = 2.8;
           callbacks.onCapture?.('bravo', st.name);
+          this.addMomentum('bravo', MOMENTUM_GAIN.station);
         } else if (Math.abs(st.captureProgress) < 0.15 && prevOwner !== 'neutral') {
           st.owner = 'neutral';
         }
@@ -4194,6 +4926,13 @@ export class CombatSystem {
         st.weaponHeat = st.overheatTimer / STATION_OVERHEAT_SEC;
       }
       const smartTargets: Array<{ unit: CombatUnit; dist: number; score: number }> = [];
+      if (st.attackerHeat.size > 0) {
+        for (const [id, h] of st.attackerHeat) {
+          const next = h * Math.max(0, 1 - dt * 0.25) - dt * 2;
+          if (next <= 0) st.attackerHeat.delete(id);
+          else st.attackerHeat.set(id, next);
+        }
+      }
       let nearestEnemy: CombatUnit | null = null;
       let nearestEnemyDist = turretRange * 1.25;
       let approachingOuter = false;
@@ -4202,7 +4941,7 @@ export class CombatSystem {
         const enemyTeam: TeamId = st.owner === 'alpha' ? 'bravo' : 'alpha';
         let enemiesNear = 0;
         for (const u of this.units) {
-          if (!u.alive || u.profile.team !== enemyTeam) continue;
+          if (!u.alive || u.profile.team !== enemyTeam || u.inSafeZone) continue;
           const d = Math.hypot(u.vehicle.posX - st.x, u.vehicle.posZ - st.z);
           if (d <= 125) enemiesNear += 1;
           if (d < turretRange * 1.25) approachingOuter = true;
@@ -4212,11 +4951,16 @@ export class CombatSystem {
             const isFlagCarrier =
               this.flagCarriers.alpha === u.profile.id || this.flagCarriers.bravo === u.profile.id;
             const proxScore = d <= 42 ? 220 : d <= 80 ? 115 : Math.max(0, (turretRange - d) * 0.8);
+            // Retaliate against whoever is hurting the station, and fear the strongest buggies
+            const heat = st.attackerHeat.get(u.profile.id) ?? 0;
             const score =
               proxScore +
               (isFlagCarrier ? 180 : 0) +
               (1 - hpRatio) * 85 +
               (d <= 95 ? 95 : 0) +
+              Math.min(170, heat * 1.1) +
+              u.powerRating * 0.08 +
+              (u.lockdownTimer > 0 ? 45 : 0) +
               (st.trackTargetId === u.profile.id ? 60 : 0); // commit to one target instead of flickering
             smartTargets.push({ unit: u, dist: d, score });
           }
@@ -4248,7 +4992,7 @@ export class CombatSystem {
         st.trackSec = primaryId !== null && primaryId === st.trackTargetId ? st.trackSec + dt : 0;
         st.trackTargetId = primaryId;
 
-        if (!isDecodedOffline && st.turretLevel > 0) {
+        if (!isDecodedOffline && st.turretLevel > 0 && !this.weaponsDisabled) {
           if (weapon.healPerSec > 0) this.repairNearbyAllies(st, weapon.healPerSec, dt);
           st.turretFireCooldown = Math.max(0, st.turretFireCooldown - dt);
           if (smartTargets.length === 0 && st.overheatTimer <= 0) {
@@ -4260,7 +5004,7 @@ export class CombatSystem {
             st.turretFireCooldown <= 0 &&
             st.trackSec >= weapon.aimSec
           ) {
-            this.fireStationVolley(st, smartTargets, terrain, daemons);
+            this.fireStationVolley(st, smartTargets, terrain, daemons, callbacks);
           }
         }
       } else {
@@ -4316,17 +5060,31 @@ export class CombatSystem {
           const lockCount = Math.min(getStationTargetCount(st.turretLevel), smartTargets.length);
           const assigned = lockCount > 0 && st.overheatTimer <= 0 ? smartTargets[t % lockCount].unit : null;
           if (assigned) {
-            const wx = st.x + td.baseLocal.x * vScale;
+            // The station group is rotated, so turret mounts and head yaw live in its local frame
+            const gYaw = st.visual.group.rotation.y;
+            const cg = Math.cos(gYaw);
+            const sgn = Math.sin(gYaw);
+            const wx = st.x + (td.baseLocal.x * cg + td.baseLocal.z * sgn) * vScale;
             const wy = st.y + td.baseLocal.y * vScale;
-            const wz = st.z + td.baseLocal.z * vScale;
-            const dx = assigned.vehicle.posX - wx;
-            const dy = (assigned.vehicle.posY + 1.0) - wy;
-            const dz = assigned.vehicle.posZ - wz;
+            const wz = st.z + (-td.baseLocal.x * sgn + td.baseLocal.z * cg) * vScale;
+            // Aim where the shot will meet the target, not where it is now
+            const av = assigned.vehicle;
+            const lead = computeLeadInterceptPoint(wx, wy, wz, weapon.speed, av.posX, av.posY + 0.9, av.posZ, av.velX, av.velY, av.velZ, 2);
+            const dx = lead.x - wx;
+            const dy = lead.y - wy;
+            const dz = lead.z - wz;
             const distXZ = Math.hypot(dx, dz) || 1;
-            const targetYaw = Math.atan2(dx, dz);
+            const targetYaw = wrapAngle(Math.atan2(dx, dz) - gYaw);
             const targetPitch = -Math.atan2(dy, distXZ);
-            td.head.rotation.y = targetYaw;
-            td.barrelPivot.rotation.x = Math.max(-0.65, Math.min(0.45, targetPitch));
+            // Turrets slew at their weapon's turn rate and only count as on target once aligned
+            const slew = getStationTurretSlew(st.type) * dt;
+            const yawErr = wrapAngle(targetYaw - td.head.rotation.y);
+            td.head.rotation.y = wrapAngle(td.head.rotation.y + Math.max(-slew, Math.min(slew, yawErr)));
+            const pitchGoal = Math.max(-0.65, Math.min(0.45, targetPitch));
+            const pitchErr = pitchGoal - td.barrelPivot.rotation.x;
+            td.barrelPivot.rotation.x += Math.max(-slew, Math.min(slew, pitchErr));
+            td.aimTargetId = assigned.profile.id;
+            td.aligned = Math.abs(yawErr) < 0.16 && Math.abs(pitchErr) < 0.2;
 
             // Project live twin-stage optic laser beam + glowing target-lock dot onto this turret's enemy!
             const laserDist = Math.hypot(dx, dy, dz) / vScale;
@@ -4339,7 +5097,12 @@ export class CombatSystem {
               td.aimLaserDot.scale.setScalar(dotPulse);
             }
           } else {
-            td.head.rotation.y = this.flagWaveTime * 0.72 + t * 0.65;
+            td.aimTargetId = null;
+            td.aligned = false;
+            const idleSlew = getStationTurretSlew(st.type) * 0.35 * dt;
+            const idleYaw = wrapAngle(this.flagWaveTime * 0.5 + t * 0.65);
+            const idleErr = wrapAngle(idleYaw - td.head.rotation.y);
+            td.head.rotation.y = wrapAngle(td.head.rotation.y + Math.max(-idleSlew, Math.min(idleSlew, idleErr)));
             td.barrelPivot.rotation.x = Math.sin(this.flagWaveTime * 1.1 + t) * 0.08;
             td.aimLaser.visible = false;
             if (td.aimLaserDot) td.aimLaserDot.visible = false;
@@ -4783,158 +5546,7 @@ export class CombatSystem {
               if (st.owner === 'neutral') st.owner = unit.profile.team;
             }
 
-            let label = '';
-            let pR = 0.2, pG = 0.85, pB = 1.0;
-            let upgradedPart = '';
-            let partTier = nextLevel;
-
-            if (stKey === 'power_proximity') {
-              unit.gunnerBoostPct = nextLevel * 4;
-              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
-              partTier = unit.moduleLevels.gunner;
-              upgradedPart = 'GUNNER MODULE';
-              label = `PROXIMITY LV ${nextLevel}/10 (+${unit.gunnerBoostPct}%)`;
-              pR = 0.15; pG = 0.86; pB = 1.0;
-            } else if (stKey === 'power_rocket') {
-              unit.rocketBoostPct = nextLevel * 4;
-              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
-              partTier = unit.moduleLevels.front;
-              upgradedPart = 'FRONT NOSE';
-              label = `ROCKETS LV ${nextLevel}/10 (+${unit.rocketBoostPct}%)`;
-              pR = 1.0; pG = 0.36; pB = 0.14;
-            } else if (stKey === 'power_speed') {
-              unit.speedBoostPct = nextLevel * 4;
-              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
-              partTier = unit.moduleLevels.sides;
-              upgradedPart = 'SIDE PODS';
-              label = `SPEED LV ${nextLevel}/10 (+${unit.speedBoostPct}%)`;
-              pR = 0.78; pG = 1.0; pB = 0.2;
-            } else if (stKey === 'power_guns') {
-              unit.gunsLevel = nextLevel;
-              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
-              partTier = unit.gunsLevel;
-              upgradedPart = 'GUN ARRAY';
-              label = `GUNS LV ${nextLevel}/10 (+${nextLevel * 14}% CAL)`;
-              pR = 1.0; pG = 0.22; pB = 0.44;
-            } else if (stKey === 'power_wheels') {
-              unit.wheelsLevel = nextLevel;
-              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
-              partTier = unit.wheelsLevel;
-              upgradedPart = 'WHEEL SYSTEM';
-              label = `WHEELS LV ${nextLevel}/10 (+${Math.round(nextLevel * 7.5)}% GRIP)`;
-              pR = 0.08; pG = 0.94; pB = 0.82;
-            } else if (stKey === 'power_multishot') {
-              unit.multishotLevel = nextLevel;
-              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
-              partTier = unit.multishotLevel;
-              upgradedPart = 'SALVO SPLITTER';
-              const shotCnt = 1 + Math.min(4, Math.floor((nextLevel + 1) / 2));
-              label = `MULTISHOT LV ${nextLevel}/10 (×${shotCnt} SHOTS)`;
-              pR = 0.85; pG = 0.28; pB = 0.95;
-            } else if (stKey === 'power_jump') {
-              unit.jumpLevel = nextLevel;
-              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
-              partTier = unit.jumpLevel;
-              upgradedPart = 'JUMP THRUSTERS';
-              label = `JUMP LV ${nextLevel}/10 (+${Math.round(nextLevel * 14.5)}% THRUST)`;
-              pR = 0.22; pG = 0.78; pB = 1.0;
-            } else if (stKey === 'power_shield') {
-              unit.shieldLevel = nextLevel;
-              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
-              partTier = unit.shieldLevel;
-              upgradedPart = 'SHIELD ARRAY';
-              label = `SHIELD LV ${nextLevel}/10 (-${Math.round(nextLevel * 4.5)}% DMG)`;
-              pR = 0.3; pG = 0.62; pB = 1.0;
-            } else if (stKey === 'power_reload') {
-              unit.reloadLevel = nextLevel;
-              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
-              partTier = unit.reloadLevel;
-              upgradedPart = 'OVERCLOCK BAY';
-              label = `OVERCLOCK LV ${nextLevel}/10 (+${nextLevel * 8}% CD)`;
-              pR = 1.0; pG = 0.55; pB = 0.14;
-            } else if (stKey === 'power_magnet') {
-              unit.magnetLevel = nextLevel;
-              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
-              partTier = unit.magnetLevel;
-              upgradedPart = 'MAGNET CORE';
-              label = `MAGNET LV ${nextLevel}/10 (+${nextLevel * 12}% HOMING)`;
-              pR = 0.68; pG = 0.35; pB = 1.0;
-            } else if (stKey === 'power_regen') {
-              unit.regenLevel = nextLevel;
-              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
-              partTier = unit.regenLevel;
-              upgradedPart = 'NANO REPAIR';
-              label = `REGEN LV ${nextLevel}/10 (+${(nextLevel * 1.6).toFixed(1)} HP/S)`;
-              pR = 0.2; pG = 0.96; pB = 0.52;
-            } else if (stKey === 'power_emp') {
-              unit.empLevel = nextLevel;
-              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
-              partTier = unit.empLevel;
-              upgradedPart = 'EMP COIL';
-              label = `EMP LV ${nextLevel}/10 (+${nextLevel * 4}% DISRUPT)`;
-              pR = 0.5; pG = 0.55; pB = 0.98;
-            } else if (stKey === 'power_crit') {
-              unit.critLevel = nextLevel;
-              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
-              partTier = unit.critLevel;
-              upgradedPart = 'OPTICS BAY';
-              label = `OPTICS LV ${nextLevel}/10 (+${nextLevel * 6}% CRIT)`;
-              pR = 1.0; pG = 0.94; pB = 0.52;
-            } else if (stKey === 'power_blast') {
-              unit.blastLevel = nextLevel;
-              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
-              partTier = unit.blastLevel;
-              upgradedPart = 'BLAST CORE';
-              label = `BLAST LV ${nextLevel}/10 (+${nextLevel * 10}% RAD)`;
-              pR = 0.98; pG = 0.44; pB = 0.42;
-            } else if (stKey === 'power_super_titan') {
-              unit.superTitanLevel = nextLevel;
-              unit.maxHp = 400 + nextLevel * 45;
-              unit.hp = Math.min(unit.maxHp, unit.hp + 45);
-              unit.parts.hull = Math.round((unit.hp / unit.maxHp) * 100);
-              unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.top + 1, nextLevel));
-              partTier = nextLevel;
-              upgradedPart = 'SUPER TITAN CORE';
-              label = `TITAN LV ${nextLevel}/10 (+${nextLevel * 45} HP / -${Math.round(nextLevel * 3.5)}% DMG)`;
-              pR = 1.0; pG = 0.92; pB = 0.64;
-            } else if (stKey === 'power_super_hyper') {
-              unit.superHyperLevel = nextLevel;
-              unit.moduleLevels.sides = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.sides + 1, nextLevel));
-              unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.back + 1, nextLevel));
-              partTier = nextLevel;
-              upgradedPart = 'SUPER HYPER DRIVE';
-              label = `HYPER LV ${nextLevel}/10 (+${nextLevel * 8}% SPD / +${nextLevel * 20}% JMP)`;
-              pR = 0.0; pG = 1.0; pB = 0.88;
-            } else if (stKey === 'power_super_rail') {
-              unit.superRailLevel = nextLevel;
-              unit.moduleLevels.gunner = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.gunner + 1, nextLevel));
-              partTier = nextLevel;
-              upgradedPart = 'SUPER RAIL CANNON';
-              label = `RAIL LV ${nextLevel}/10 (+${nextLevel * 18}% DMG)`;
-              pR = 1.0; pG = 0.16; pB = 0.83;
-            } else if (stKey === 'power_super_nova') {
-              unit.superNovaLevel = nextLevel;
-              unit.moduleLevels.front = Math.min(MAX_STATION_LEVEL, Math.max(unit.moduleLevels.front + 1, nextLevel));
-              partTier = nextLevel;
-              upgradedPart = 'SUPER NOVA REACTOR';
-              label = `NOVA LV ${nextLevel}/10 (+${nextLevel * 18}% RKT / +${nextLevel * 12}% RAD)`;
-              pR = 1.0; pG = 0.68; pB = 0.0;
-            } else {
-              // Armory advances weapon tier & progressively upgrades Rear Shell & Canopy Top modules (1..10)
-              unit.weaponTier = Math.min(3, 1 + Math.floor(nextLevel / 3));
-              unit.powerCooldown = 0;
-              if (unit.moduleLevels.back <= unit.moduleLevels.top) {
-                unit.moduleLevels.back = Math.min(MAX_STATION_LEVEL, unit.moduleLevels.back + 1);
-                partTier = unit.moduleLevels.back;
-                upgradedPart = 'REAR SHELL';
-              } else {
-                unit.moduleLevels.top = Math.min(MAX_STATION_LEVEL, unit.moduleLevels.top + 1);
-                partTier = unit.moduleLevels.top;
-                upgradedPart = 'CANOPY TOP';
-              }
-              label = `ARMORY LV ${nextLevel}/10 · MK ${unit.weaponTier === 3 ? 'III' : unit.weaponTier === 2 ? 'II' : 'I'}`;
-              pR = 1.0; pG = 0.78; pB = 0.2;
-            }
+            let { label, pR, pG, pB, upgradedPart, partTier } = this.applyStationUpgradeLevel(unit, stKey, nextLevel);
 
             // Advance assembled base white shell modules (1..5), and once all 5 assemble snap in module 6 (full gunner dome)!
             const prevShell = unit.upgradeLevel;
@@ -6152,7 +6764,7 @@ export class CombatSystem {
       }
 
       if (ex.flashLight) {
-        ex.flashLight.intensity = Math.max(0, 135 * Math.pow(1 - t, 2.5));
+        ex.flashLight.intensity = ex.flashLight.userData.lit === false ? 0 : Math.max(0, 135 * Math.pow(1 - t, 2.5));
       }
     }
 
@@ -6216,6 +6828,7 @@ export class CombatSystem {
     targets: Array<{ unit: CombatUnit; dist: number }>,
     terrain: TerrainData,
     daemons: DaemonSystemState,
+    callbacks?: CombatCallbacks,
   ): void {
     const weapon = getStationWeapon(st.type);
     const isMissile = getStationWeaponClass(st.type) === 'missile';
@@ -6228,10 +6841,30 @@ export class CombatSystem {
 
     for (const { unit: target } of targets) {
       if (engaged >= maxTargets) break;
-      const turret = st.visual?.defenseTurrets[(engaged + Math.floor(this.flagWaveTime * 2.2)) % turretCount];
-      const ox = st.x + (turret ? turret.baseLocal.x * vScale : 0);
+      // Fire from a turret that is tracking this target and has swung onto it
+      let turret: ArenaStationVisual['defenseTurrets'][number] | undefined;
+      let trackingAny = false;
+      const tlist = st.visual?.defenseTurrets ?? [];
+      for (let k = 0; k < turretCount; k++) {
+        const cand = tlist[(k + this.stationShotRotor) % turretCount];
+        if (!cand || cand.aimTargetId !== target.profile.id) continue;
+        trackingAny = true;
+        if (cand.aligned) {
+          turret = cand;
+          break;
+        }
+      }
+      if (st.visual && tlist.length > 0 && !turret) {
+        if (trackingAny) continue; // still swinging round
+        turret = tlist[(engaged + Math.floor(this.flagWaveTime * 2.2)) % turretCount];
+      }
+      this.stationShotRotor++;
+      const gYaw = st.visual?.group.rotation.y ?? 0;
+      const cg = Math.cos(gYaw);
+      const sgn = Math.sin(gYaw);
+      const ox = st.x + (turret ? (turret.baseLocal.x * cg + turret.baseLocal.z * sgn) * vScale : 0);
       const oy = st.y + (turret ? turret.baseLocal.y * vScale : 4.6);
-      const oz = st.z + (turret ? turret.baseLocal.z * vScale : 0);
+      const oz = st.z + (turret ? (-turret.baseLocal.x * sgn + turret.baseLocal.z * cg) * vScale : 0);
       const v = target.vehicle;
       if (!this.hasLineOfSight(terrain, ox, oy, oz, v.posX, v.posY + 1, v.posZ)) continue;
 
@@ -6299,9 +6932,15 @@ export class CombatSystem {
           bolt.vz = (nz + (Math.random() - 0.5) * weapon.spread) * weapon.speed;
           bolt.life = 1.35;
           bolt.damage = damage;
-          bolt.colorNum = weapon.empSec > 0 ? 0x7c8cff : teamHex;
+          // Each weapon family has its own tracer: white-hot rail slugs, violet ion bolts,
+          // short orange flak pellets, green repair darts and team-coloured autocannon rounds
+          const cls = getStationWeaponClass(st.type);
+          bolt.colorNum =
+            cls === 'ion' ? 0x9b7bff : cls === 'rail' ? 0xd8f6ff : cls === 'repair' ? 0x6dffb0 : cls === 'flak' ? 0xffb347 : teamHex;
           (bolt.mesh.material as THREE.MeshBasicMaterial).color.setHex(bolt.colorNum);
-          bolt.mesh.scale.set(isRail ? 2.6 : 1.6, isRail ? 2.6 : 1.6, isRail ? 11 : 4.6);
+          if (isRail) bolt.mesh.scale.set(2.8, 2.8, 14);
+          else if (cls === 'flak') bolt.mesh.scale.set(1.15, 1.15, 2.4);
+          else bolt.mesh.scale.set(1.6, 1.6, 4.6);
           bolt.mesh.position.set(bolt.x, bolt.y, bolt.z);
           _vC.set(bolt.x + nx, bolt.y + ny, bolt.z + nz);
           bolt.mesh.lookAt(_vC);
@@ -6311,6 +6950,7 @@ export class CombatSystem {
         }
       }
       engaged++;
+      callbacks?.onStationShot?.(ox, oz, getStationWeaponClass(st.type));
 
       if (turret) {
         turret.recoil = 0.52;
@@ -6369,10 +7009,38 @@ export class CombatSystem {
       t.shadowMesh.visible = false;
       return;
     }
+    const px0 = t.x;
+    const py0 = t.y;
+    const pz0 = t.z;
     t.x += t.vx * dt;
     t.y += t.vy * dt;
     t.z += t.vz * dt;
     t.vy -= 9.8 * dt; // realistic heavy ballistic bullet drop
+
+    // Supersonic crack when an enemy round passes close to the player
+    const me = this.units[0];
+    if (callbacks.onBulletFlyby && me && me.alive && t.ownerId !== 0) {
+      const ownerTeam = t.ownerId >= 0 ? this.units[t.ownerId]?.profile.team : undefined;
+      if (ownerTeam !== 'alpha') {
+        const sx = t.x - px0;
+        const sy = t.y - py0;
+        const sz = t.z - pz0;
+        const qx = me.vehicle.posX - px0;
+        const qy = me.vehicle.posY + 1 - py0;
+        const qz = me.vehicle.posZ - pz0;
+        const segL2 = sx * sx + sy * sy + sz * sz || 1;
+        const u = (qx * sx + qy * sy + qz * sz) / segL2;
+        if (u > 0 && u <= 1) {
+          const cx = qx - sx * u;
+          const cy = qy - sy * u;
+          const cz = qz - sz * u;
+          const miss = Math.sqrt(cx * cx + cy * cy + cz * cz);
+          if (miss > 1.4 && miss < 9) {
+            callbacks.onBulletFlyby(1 - (miss - 1.4) / 7.6, px0 + sx * u, pz0 + sz * u);
+          }
+        }
+      }
+    }
 
     t.mesh.position.set(t.x, t.y, t.z);
     _vC.set(t.x + t.vx, t.y + t.vy, t.z + t.vz);
@@ -6409,6 +7077,9 @@ export class CombatSystem {
         );
       }
       // Small spark ricochet if hitting rock
+      if (surf === 'rock' && callbacks.onRicochet && Math.random() < 0.35) {
+        callbacks.onRicochet(t.x, t.z);
+      }
       if (surf === 'rock') {
         _tmpCol.setHex(t.colorNum);
         emitCustomParticle(

@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   createAiRivals,
+  setAiGarage,
+  setAiDriveMode,
+  getTeamPostures,
   placeVehicleAtSpawn,
   resolveBuggyCollisions,
   snapshotRivals,
@@ -9,7 +12,7 @@ import {
   type AiRivalState,
   type SupportDirective,
 } from './ai';
-import { DuneAudioEngine } from './audio';
+import { DuneAudioEngine, type SoundSpot } from './audio';
 import {
   applyBuggyEnvMap,
   buildBuggyModel,
@@ -34,17 +37,30 @@ import {
   seedApproachTracks,
   snapshotDaemons,
   stepDaemonSystem,
+  setCustomParticleSink,
   type DaemonSystemState,
 } from './daemons';
+import { GpuBurstSystem } from './gpuBursts';
+import { garageSurfaceUnder, getGarageRampPoints, isInGarageSafeZone } from './garageZone';
+import { UnitOverlays } from './unitOverlays';
 import {
   createInitialWeather,
   createVehicleState,
   flipVehicleRight,
+  setPlatformSampler,
   stepVehiclePhysics,
   stepWeather,
   type VehicleState,
 } from './physics';
 import { generateTerrain, sampleTerrainHeight, type TerrainData } from './terrain';
+import {
+  DEFAULT_MATCH_CONFIG,
+  MATCH_MAX_TEAM_SIZE,
+  clampDriveCompanions,
+  clampTeamSize,
+  worldSizeForTeamSize,
+  type MatchConfig,
+} from './matchConfig';
 import { getWorldById } from './superWorlds';
 import {
   GraphicsGovernor,
@@ -124,6 +140,7 @@ function detectSoftwareGl(): boolean {
 }
 
 export class AimDuneEngine {
+  private matchConfig: MatchConfig = { ...DEFAULT_MATCH_CONFIG };
   private container: HTMLElement;
   private callbacks: EngineCallbacks;
   private isSoftwareGl: boolean;
@@ -163,6 +180,8 @@ export class AimDuneEngine {
   private particleGeo: THREE.BufferGeometry;
   private particleMat: THREE.ShaderMaterial;
   private particlePoints: THREE.Points;
+  private gpuBursts!: GpuBurstSystem;
+  private unitOverlays!: UnitOverlays;
   private particleAlphas: Float32Array;
 
   // Persistent aftermath tire track instanced mesh
@@ -351,7 +370,8 @@ export class AimDuneEngine {
     );
 
     // Generate Open-World Terrain, Player Buggy, 3 AI Rival Buggies, Weather & 30 Daemons
-    this.terrain = generateTerrain(initialSeed, 196, 1320);
+    this.matchConfig = { ...DEFAULT_MATCH_CONFIG, seed: initialSeed, terrain: { ...DEFAULT_MATCH_CONFIG.terrain } };
+    this.terrain = this.buildTerrain(initialSeed);
     this.world = buildWorldMeshes(this.terrain, this.textures, !this.isSoftwareGl);
     this.scene.add(this.world.group);
 
@@ -372,7 +392,7 @@ export class AimDuneEngine {
 
     this.vehicle = createVehicleState(this.terrain);
     placeVehicleAtSpawn(this.vehicle, this.terrain, 0);
-    this.rivalStates = createAiRivals(this.terrain);
+    this.rivalStates = this.createRivalsForMode();
     this.rivalRigs = this.rivalStates.map((r) => {
       const rig = buildBuggyModel(
         this.textures,
@@ -411,10 +431,13 @@ export class AimDuneEngine {
     this.combat.registerUnits(
       this.vehicle,
       this.buggy,
-      this.rivalStates.map((rs, i) => ({ vehicle: rs.vehicle, rig: this.rivalRigs[i] })),
+      this.rivalStates.map((rs, i) => ({ vehicle: rs.vehicle, rig: this.rivalRigs[i], profileId: rs.id })),
     );
     this.combat.registerStations(this.world.stations);
     this.combat.registerCtfVisuals(this.world.ctf);
+    this.combat.setGarageInfo(this.world.garage);
+    setAiGarage(this.world.garage);
+    this.applyDriveMode();
     this.combatCallbacks = {
       onCrater: (bounds, scorchHex) => {
         applyCraterVisuals(this.world, this.terrain, bounds, scorchHex);
@@ -424,12 +447,11 @@ export class AimDuneEngine {
         const fall = Math.max(0, 1 - d / 110);
         if (fall > 0.05) {
           this.trauma = Math.min(1, this.trauma + strength * fall * 0.95);
-          this.audio.playExplosion(strength * fall, weapon);
         }
+        if (d < 1400) this.audio.playExplosion(strength, weapon, this.soundSpot(x, z));
       },
-      onGunshot: (isPlayer, dist, tier) => {
-        const fall = isPlayer ? 1.0 : Math.max(0.08, 1 - dist / 115);
-        this.audio.playGunshot(fall * (isPlayer ? 0.95 : 0.65), tier);
+      onGunshot: (isPlayer, _dist, tier, x, z) => {
+        this.audio.playGunshot(tier, isPlayer ? { dist: 0, pan: 0, own: true } : this.soundSpot(x, z));
         if (isPlayer && this.gunnerMode) {
           this.gunnerRecoilKick = Math.min(1, this.gunnerRecoilKick + 0.55);
         }
@@ -444,9 +466,19 @@ export class AimDuneEngine {
           this.trauma = Math.min(1, this.trauma + 0.14);
         }
       },
-      onRocketLaunch: (isPlayer, dist) => {
-        const fall = isPlayer ? 1.0 : Math.max(0.12, 1 - dist / 120);
-        this.audio.playRocketLaunch(fall);
+      onRocketLaunch: (isPlayer, _dist, x, z) => {
+        this.audio.playRocketLaunch(isPlayer ? { dist: 0, pan: 0, own: true } : this.soundSpot(x, z));
+      },
+      onStationShot: (x, z, cls) => {
+        const sp = this.soundSpot(x, z);
+        if (sp.dist < 600) this.audio.playStationShot(cls, sp);
+      },
+      onBulletFlyby: (closeness, x, z) => {
+        this.audio.playFlyby(closeness, this.soundSpot(x, z).pan);
+      },
+      onRicochet: (x, z) => {
+        const sp = this.soundSpot(x, z);
+        if (sp.dist < 60) this.audio.playRicochet(sp);
       },
       onArmorHit: (isPlayer, strength) => {
         if (isPlayer) {
@@ -466,9 +498,8 @@ export class AimDuneEngine {
       onCapture: (owner) => {
         this.audio.playCapture(owner === 'alpha');
       },
-      onSuperRocket: (isPlayer, dist) => {
-        const fall = isPlayer ? 1.0 : Math.max(0.18, 1 - dist / 145);
-        this.audio.playSuperRocket(fall);
+      onSuperRocket: (isPlayer, _dist, x, z) => {
+        this.audio.playSuperRocket(isPlayer ? { dist: 0, pan: 0, own: true } : this.soundSpot(x, z));
         if (isPlayer) {
           this.trauma = Math.min(1, this.trauma + 0.42);
         }
@@ -601,6 +632,21 @@ export class AimDuneEngine {
     this.particlePoints.frustumCulled = false;
     this.particlePoints.renderOrder = 3;
     this.scene.add(this.particlePoints);
+
+    // GPU-simulated burst particles for every combat effect (explosions, sparks, smoke)
+    this.gpuBursts = new GpuBurstSystem(this.textures.particleSoft, this.renderer.getPixelRatio(), this.isSoftwareGl ? 2048 : 6144);
+    this.gpuBursts.budgetPerFrame = this.isSoftwareGl ? 160 : 420;
+    this.scene.add(this.gpuBursts.points);
+    this.unitOverlays = new UnitOverlays(this.scene);
+    // Every buggy can drive on the central garage deck and ramps
+    setPlatformSampler((x, z, refY) => {
+      const gs = garageSurfaceUnder(this.world.garage, x, z, refY);
+      return gs ? { height: gs.y, nx: gs.nx, ny: gs.ny, nz: gs.nz } : null;
+    });
+    this.combat.setSafeZoneTest((x, y, z) => isInGarageSafeZone(this.world.garage, x, y, z));
+    setCustomParticleSink((x, y, z, vx, vy, vz, r, g, b, size, life, drag, gravity, kind) =>
+      this.gpuBursts.emit(x, y, z, vx, vy, vz, r, g, b, size, life, drag, gravity, kind),
+    );
 
     // Persistent Aftermath Tire Track InstancedMesh (Daemon 21)
     this.trackGeo = new THREE.PlaneGeometry(0.6, 1.38);
@@ -1178,10 +1224,11 @@ export class AimDuneEngine {
       ty = Math.max(ret.y, sampleTerrainHeight(this.terrain, tx, tz) + 1.0);
       yaw = ret.yaw;
     } else {
-      tx = (g.ramp2StartX ?? g.x - 42) - 18;
-      tz = g.ramp2StartZ ?? g.z;
+      const foot = getGarageRampPoints(g, 'alpha');
+      tx = foot.footX;
+      tz = foot.footZ - 10;
       ty = sampleTerrainHeight(this.terrain, tx, tz) + 1.0;
-      yaw = -Math.PI * 0.5;
+      yaw = Math.PI;
     }
     this.vehicle.posX = tx;
     this.vehicle.posY = ty;
@@ -1228,6 +1275,19 @@ export class AimDuneEngine {
     this.superView = enabled;
     if (enabled) this.gunnerMode = false;
     else this.camInit = false;
+    this.emitTelemetry();
+  }
+
+  /** Teammate lockdown [Y]: nearby allies brace at 3x damage and systems, with group combo. */
+  /** Skill the garage parking spots upgrade for the player ('auto' = weakest first). */
+  public setGaragePick(pick: StationType | 'auto'): void {
+    this.combat.playerGaragePick = pick;
+    this.emitTelemetry();
+  }
+
+  public triggerTeamLockdown(): void {
+    this.combat.triggerTeamLockdown();
+    this.audio.playRadioSquelch();
     this.emitTelemetry();
   }
 
@@ -1323,6 +1383,7 @@ export class AimDuneEngine {
     this.perfScale = layers.explosions ? spec.maxParticlesRatio : 0.05;
     this.daemons.perfScale = this.perfScale;
     this.particlePoints.visible = layers.explosions;
+    this.gpuBursts.points.visible = layers.explosions;
     this.particleGeo.setDrawRange(
       0,
       Math.max(0, Math.floor(this.daemons.capacity * (layers.explosions ? spec.maxParticlesRatio : 0))),
@@ -1347,6 +1408,72 @@ export class AimDuneEngine {
     }
   }
 
+  private isDriveMode(): boolean {
+    return this.matchConfig.mode === 'drive';
+  }
+
+  private buildTerrain(seed: number): TerrainData {
+    const drive = this.isDriveMode();
+    // Free drive gets the full-size map with no power stations on it
+    return generateTerrain(
+      seed,
+      196,
+      worldSizeForTeamSize(drive ? MATCH_MAX_TEAM_SIZE : this.matchConfig.teamSize),
+      drive ? { ...this.matchConfig.terrain, stationDensity: 'none' } : this.matchConfig.terrain,
+    );
+  }
+
+  /** Battle: n vs n. Free drive: the player plus 0-3 friendly buggies and no enemies. */
+  private createRivalsForMode(): AiRivalState[] {
+    if (this.isDriveMode()) {
+      return createAiRivals(this.terrain, 1 + clampDriveCompanions(this.matchConfig.driveCompanions), 0);
+    }
+    return createAiRivals(this.terrain, this.matchConfig.teamSize);
+  }
+
+  private applyDriveMode(): void {
+    const drive = this.isDriveMode();
+    this.combat.setDriveMode(drive);
+    setAiDriveMode(drive);
+    if (this.unitOverlays) this.unitOverlays.driveHidden = drive;
+    this.supportOrder = 'free';
+  }
+
+  public getMatchConfig(): MatchConfig {
+    return {
+      ...this.matchConfig,
+      terrain: { ...this.matchConfig.terrain },
+    };
+  }
+
+  private readonly _sndFwd = new THREE.Vector3();
+  /** Distance and left/right pan of a world point as heard from the camera. */
+  private soundSpot(x: number, z: number): SoundSpot {
+    const cam = this.camera.position;
+    const dx = x - cam.x;
+    const dz = z - cam.z;
+    const d = Math.hypot(x - this.vehicle.posX, z - this.vehicle.posZ);
+    this.camera.getWorldDirection(this._sndFwd);
+    // camera right = forward x up
+    const rx = -this._sndFwd.z;
+    const rz = this._sndFwd.x;
+    const rl = Math.hypot(rx, rz) || 1;
+    const l = Math.hypot(dx, dz) || 1;
+    return { dist: d, pan: (dx * rx + dz * rz) / (rl * l) };
+  }
+
+  /** Rebuild the world for a new mode, team size, station density and seed system. */
+  public applyMatchConfig(cfg: MatchConfig): void {
+    this.matchConfig = {
+      mode: cfg.mode === 'drive' ? 'drive' : 'battle',
+      driveCompanions: clampDriveCompanions(cfg.driveCompanions),
+      teamSize: clampTeamSize(cfg.teamSize),
+      seed: Math.max(1, Math.floor(cfg.seed)),
+      terrain: { ...cfg.terrain },
+    };
+    this.regenerateTerrain(this.matchConfig.seed);
+  }
+
   public regenerateTerrain(newSeed: number): void {
     this.supportOrder = 'free';
     this.escortIds.clear();
@@ -1360,13 +1487,14 @@ export class AimDuneEngine {
       rig.dispose();
     });
 
-    this.terrain = generateTerrain(newSeed, 196, 1320);
+    this.matchConfig.seed = newSeed;
+    this.terrain = this.buildTerrain(newSeed);
     this.world = buildWorldMeshes(this.terrain, this.textures, !this.isSoftwareGl);
     this.scene.add(this.world.group);
 
     this.vehicle = createVehicleState(this.terrain);
     placeVehicleAtSpawn(this.vehicle, this.terrain, 0);
-    this.rivalStates = createAiRivals(this.terrain);
+    this.rivalStates = this.createRivalsForMode();
     this.rivalRigs = this.rivalStates.map((r) => {
       const rig = buildBuggyModel(
         this.textures,
@@ -1389,10 +1517,13 @@ export class AimDuneEngine {
     this.combat.registerUnits(
       this.vehicle,
       this.buggy,
-      this.rivalStates.map((rs, i) => ({ vehicle: rs.vehicle, rig: this.rivalRigs[i] })),
+      this.rivalStates.map((rs, i) => ({ vehicle: rs.vehicle, rig: this.rivalRigs[i], profileId: rs.id })),
     );
     this.combat.registerStations(this.world.stations);
     this.combat.registerCtfVisuals(this.world.ctf);
+    this.combat.setGarageInfo(this.world.garage);
+    setAiGarage(this.world.garage);
+    this.applyDriveMode();
     this.spawnSuperCar();
 
     this.daemons = createDaemonSystem(this.isSoftwareGl ? 1200 : 2000, 640);
@@ -1644,6 +1775,10 @@ export class AimDuneEngine {
         this.toggleFullStopLock();
         return;
       }
+      if (code === 'KeyY') {
+        this.triggerTeamLockdown();
+        return;
+      }
       if (code === 'KeyZ' && this.gunnerMode) {
         this.cycleGunnerZoom(1);
         return;
@@ -1671,6 +1806,7 @@ export class AimDuneEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.particleMat.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    this.gpuBursts?.setPixelRatio(this.renderer.getPixelRatio());
   }
 
   private mergeInputs(): void {
@@ -1857,63 +1993,24 @@ export class AimDuneEngine {
         }
       }
 
-      // === 5x GRAND HEALING GARAGE DECK + DUAL-RAMP FREE-DRIVE COLLISION ===
+      // === CENTRAL GARAGE: deck and both ramps are driven on through the physics platform hook ===
       const gInfo = this.world.garage;
-      const halfW = gInfo.width * 0.5 - 1.5;
-      const inDeckXZ =
-        Math.abs(this.vehicle.posX - gInfo.x) <= halfW &&
-        this.vehicle.posZ >= gInfo.bayStartZ &&
-        this.vehicle.posZ <= gInfo.terraceEndZ - 1.2;
-      // Primary North ramp
-      const inRamp1XZ =
-        Math.abs(this.vehicle.posX - gInfo.rampStartX) <= gInfo.rampWidth * 0.5 - 0.6 &&
-        this.vehicle.posZ >= gInfo.rampStartZ &&
-        this.vehicle.posZ < gInfo.rampEndZ;
-      // Secondary West ramp heading straight to center battlefield
-      const inRamp2XZ =
-        gInfo.ramp2StartX !== undefined &&
-        gInfo.ramp2EndX !== undefined &&
-        gInfo.ramp2StartZ !== undefined &&
-        gInfo.ramp2Width !== undefined &&
-        gInfo.ramp2StartY !== undefined &&
-        Math.abs(this.vehicle.posZ - gInfo.ramp2StartZ) <= gInfo.ramp2Width * 0.5 - 0.6 &&
-        this.vehicle.posX >= gInfo.ramp2StartX &&
-        this.vehicle.posX < gInfo.ramp2EndX;
-
-      let garageSurfaceY: number | null = null;
-      if (inDeckXZ) {
-        garageSurfaceY = gInfo.deckY + 0.85;
-      } else if (inRamp1XZ) {
-        const tRamp = (this.vehicle.posZ - gInfo.rampStartZ) / (gInfo.rampEndZ - gInfo.rampStartZ);
-        garageSurfaceY = gInfo.rampStartY + tRamp * (gInfo.deckY - gInfo.rampStartY) + 0.85;
-      } else if (inRamp2XZ && gInfo.ramp2StartX !== undefined && gInfo.ramp2EndX !== undefined && gInfo.ramp2StartY !== undefined) {
-        const tRamp2 = (this.vehicle.posX - gInfo.ramp2StartX) / (gInfo.ramp2EndX - gInfo.ramp2StartX);
-        garageSurfaceY = gInfo.ramp2StartY + tRamp2 * (gInfo.deckY - gInfo.ramp2StartY) + 0.85;
-      }
-
-      if (garageSurfaceY !== null && this.vehicle.posY <= garageSurfaceY + 2.4 && this.vehicle.posY >= garageSurfaceY - 7.5) {
-        this.vehicle.posY = garageSurfaceY;
-        if (this.vehicle.velY < 0) this.vehicle.velY = 0;
-        this.vehicle.airborne = false;
-        this.vehicle.airHeight = 0;
-        // Soft glass-balustrade rail clamp along South & East edges (leaves North & West ramps wide open!)
-        if (inDeckXZ && this.vehicle.posZ > gInfo.terraceEndZ - 2.6) {
-          this.vehicle.posZ = gInfo.terraceEndZ - 2.6;
-          if (this.vehicle.velZ > 0) this.vehicle.velZ *= -0.22;
-        }
-        if (inDeckXZ && this.vehicle.posX > gInfo.x + halfW - 1.2) {
-          this.vehicle.posX = gInfo.x + halfW - 1.2;
-          if (this.vehicle.velX > 0) this.vehicle.velX *= -0.22;
+      const gSurf = garageSurfaceUnder(gInfo, this.vehicle.posX, this.vehicle.posZ, this.vehicle.posY);
+      if (gSurf?.zone === 'deck') {
+        // Glass balustrades along the East and West edges
+        const halfW = gInfo.width * 0.5 - 2.2;
+        if (Math.abs(this.vehicle.posX - gInfo.x) > halfW) {
+          const sgn = Math.sign(this.vehicle.posX - gInfo.x);
+          this.vehicle.posX = gInfo.x + sgn * halfW;
+          if (this.vehicle.velX * sgn > 0) this.vehicle.velX *= -0.22;
         }
       }
-
-      const nowInGarage =
-        inDeckXZ && Math.abs(this.vehicle.posY - (gInfo.deckY + 0.85)) < 5.5;
+      const nowInGarage = gSurf?.zone === 'deck';
       this.inHealingGarage = nowInGarage;
       this.inTerraceView =
         nowInGarage && this.vehicle.posZ >= gInfo.terraceStartZ - 1.5;
 
-      this.combat.setPlayerProtected(nowInGarage);
+      this.combat.setPlayerProtected(gSurf !== null);
 
       // Soundproof calm inside Healing Garage + rapid full HP & 20-part rehab
       if (nowInGarage) {
@@ -2041,6 +2138,7 @@ export class AimDuneEngine {
         this.combat.getStationSnapshots(),
         this.combat.getCtfSnapshot(this.terrain),
         supportDirective,
+        { scores: this.combat.teamScores, momentum: this.combat.teamMomentum },
       );
       this.updateWaypointBeacons(dt);
       const rivalImpact = resolveBuggyCollisions(this.vehicle, this.rivalStates, units);
@@ -2344,6 +2442,16 @@ export class AimDuneEngine {
       }
     }
     this.world.skyMesh.position.copy(this.camera.position);
+    if (this.gameState === 'playing') {
+      this.camera.updateMatrixWorld();
+      this.unitOverlays.update(
+        this.combat.getUnits(),
+        this.camera,
+        'alpha',
+        dt,
+        this.cameraMode === 'cockpit' || this.cameraMode === 'hood' || this.gunnerMode,
+      );
+    }
     this.renderer.render(this.scene, this.camera);
     } catch (err) {
       console.warn('Frame skipped:', err);
@@ -2571,6 +2679,7 @@ export class AimDuneEngine {
       0.1 + (1 - this.world.skyUniforms.uNightAmount.value) * 0.62 + this.weather.wetness * 0.14;
     this.particleMat.uniforms.uLightLevel.value =
       1 - this.world.skyUniforms.uNightAmount.value * 0.56 + lightning * 0.3;
+    this.gpuBursts.update(dt, this.particleMat.uniforms.uLightLevel.value);
     this.renderer.toneMappingExposure += (solar.exposure - this.renderer.toneMappingExposure) * blend;
 
     // Live ground surface response to active weather (rain darkening/wet sheen + snow frost dusting!)
@@ -3661,6 +3770,49 @@ export class AimDuneEngine {
       scoreboard: this.combat.getScoreboard(
         new Map(this.rivalStates.map((r) => [r.id, { role: r.role, aiMode: r.aiMode }])),
       ),
+      gunnerStation: (() => {
+        if (!this.gunnerMode) return null;
+        // The gunner sight sits at screen centre: pick the station closest to it on screen
+        let best: { id: number; sx: number; sy: number; d: number } | null = null;
+        for (const c of this.combat.getStationCenters()) {
+          const distM = Math.hypot(c.x - this.vehicle.posX, c.z - this.vehicle.posZ);
+          if (distM > 650) continue;
+          _camTarget.set(c.x, c.y + 3.5, c.z).project(this.camera);
+          if (_camTarget.z > 1) continue;
+          const sx = _camTarget.x * 0.5 + 0.5;
+          const sy = -_camTarget.y * 0.5 + 0.5;
+          const d = Math.hypot(sx - 0.5, sy - 0.5);
+          // Larger and nearer stations can be picked further from the crosshair
+          const tol = Math.min(0.2, 0.05 + (c.radius / Math.max(20, distM)) * 0.9);
+          if (d > tol) continue;
+          if (!best || d < best.d) best = { id: c.id, sx, sy, d };
+        }
+        if (!best) return null;
+        const stats = this.combat.getStationFullStats(best.id, this.vehicle.posX, this.vehicle.posZ);
+        return stats ? { ...stats, screenX: best.sx, screenY: best.sy } : null;
+      })(),
+      garage: this.combat.getPlayerGarageState(),
+      driveMode: this.isDriveMode(),
+      battle: (() => {
+        const pu = this.combat.getUnit(0);
+        const units = this.combat.getUnits();
+        return {
+          alphaMomentum: Math.round(this.combat.teamMomentum.alpha),
+          bravoMomentum: Math.round(this.combat.teamMomentum.bravo),
+          playerPower: pu?.powerRating ?? 0,
+          groupAllies: pu?.groupAllies ?? 0,
+          groupEnemies: pu?.groupEnemies ?? 0,
+          allyPower: Math.round(pu?.groupAllyPower ?? 0),
+          enemyPower: Math.round(pu?.groupEnemyPower ?? 0),
+          attackMult: pu ? Math.round(this.combat.getAttackMultiplier(pu) * 100) / 100 : 1,
+          lockdownCooldown: Math.ceil(this.combat.getLockdownCooldown()),
+          lockdownCooldownMax: this.combat.getLockdownCooldownMax(),
+          lockdownActive: units.filter((u) => u.lockdownTimer > 0).length,
+          lockdownCombo: pu?.lockdownCombo ?? 0,
+          teamSize: this.matchConfig.teamSize,
+          postures: getTeamPostures(this.rivalStates),
+        };
+      })(),
       currentWorldId: this.currentWorldId,
       currentWorldCode: getWorldById(this.currentWorldId).code,
       currentWorldName: getWorldById(this.currentWorldId).name,
@@ -3695,6 +3847,10 @@ export class AimDuneEngine {
   }
 
   public dispose(): void {
+    setCustomParticleSink(null);
+    setPlatformSampler(null);
+    this.gpuBursts?.dispose();
+    this.unitOverlays?.dispose();
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);

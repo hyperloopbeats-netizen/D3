@@ -1,12 +1,28 @@
 import type { SurfaceType } from './types';
+import { buildSoundBank, ENGINE_LOOP_IDLE_RPM, type GunTier, type SoundBank } from './soundBank';
+
+/** Where a sound comes from, relative to the listener. */
+export interface SoundSpot {
+  /** metres from the listener */
+  dist: number;
+  /** -1 = hard left, +1 = hard right */
+  pan: number;
+  /** the listener's own vehicle (no travel delay, no distance filtering) */
+  own?: boolean;
+}
+
+const SPEED_OF_SOUND = 343;
+const MAX_VOICES = 44;
 
 /**
  * Movie-grade procedural Web Audio synthesizer:
  * - Supercharged V8 war-rig rumble (choppy sub-bass idle + roaring exhaust + blower whine)
  * - Surface-specific tire scrub/sand/mud/water/gravel/snow noise
  * - Speed-driven canyon wind rush & metal roll-cage scrape
- * - Layered realistic .50 cal rifle crack (supersonic snap + barrel thump + bolt clack)
- * - Theater-grade cinematic explosions (chest sub-boom + rolling rumble tail + debris hiss)
+ * - Combat sounds come from soundBank.ts: gunshots, blasts, rockets, ricochets,
+ *   flybys and armour hits are synthesised from physical models (no recordings),
+ *   then placed in the world with speed-of-sound delay, air absorption, panning
+ *   and an open-desert reverb.
  * - Repair/Heal depot welding chime & Weapon Upgrade hydraulic lock sound
  */
 export class DuneAudioEngine {
@@ -30,6 +46,12 @@ export class DuneAudioEngine {
   private masterVolume = 0.72;
   private sfxVolume = 0.85;
   private enabled = false;
+  private bank: SoundBank | null = null;
+  private reverbIn: GainNode | null = null;
+  private engineLoop: AudioBufferSourceNode | null = null;
+  private voices = 0;
+  private lastFlyby = 0;
+  private lastRicochet = 0;
 
   public isEnabled(): boolean {
     return this.enabled;
@@ -87,9 +109,23 @@ export class DuneAudioEngine {
     this.engineGain = this.ctx.createGain();
     this.engineGain.gain.value = 0.13;
 
-    this.osc1.connect(this.engineFilter);
+    // Synthesised V8 firing pulses carry the engine; the saws now only add a little grit
+    this.bank = buildSoundBank(this.ctx);
+    this.engineLoop = this.ctx.createBufferSource();
+    this.engineLoop.buffer = this.bank.engineLoop;
+    this.engineLoop.loop = true;
+    const loopGain = this.ctx.createGain();
+    loopGain.gain.value = 1.35;
+    this.engineLoop.connect(loopGain);
+    loopGain.connect(this.engineFilter);
+    gritGain.gain.value = 0.06;
+    const sawGain = this.ctx.createGain();
+    sawGain.gain.value = 0.12;
+    this.osc1.connect(sawGain);
+    sawGain.connect(this.engineFilter);
     this.osc2.connect(gritGain);
     gritGain.connect(this.engineFilter);
+    subGain.gain.value = 0.34;
     this.oscSub.connect(subGain);
     subGain.connect(this.engineFilter);
     this.engineFilter.connect(this.engineGain);
@@ -148,6 +184,18 @@ export class DuneAudioEngine {
     this.scrapeFilter.connect(this.scrapeGain);
     this.scrapeGain.connect(this.masterGain);
 
+    // Open-desert reverb: distant fire picks up ground bounce and dune echoes
+    const conv = this.ctx.createConvolver();
+    conv.buffer = this.bank.reverbIR;
+    this.reverbIn = this.ctx.createGain();
+    this.reverbIn.gain.value = 1;
+    const revOut = this.ctx.createGain();
+    revOut.gain.value = 0.55;
+    this.reverbIn.connect(conv);
+    conv.connect(revOut);
+    revOut.connect(this.sfxGain);
+
+    this.engineLoop.start();
     this.osc1.start();
     this.osc2.start();
     this.oscSub.start();
@@ -223,7 +271,11 @@ export class DuneAudioEngine {
     this.osc1.frequency.setTargetAtTime(baseFreq, t, 0.035);
     this.osc2.frequency.setTargetAtTime(baseFreq * 1.498 + 1.8, t, 0.035);
     this.oscSub.frequency.setTargetAtTime(baseFreq * 0.5, t, 0.04);
-    this.engineFilter.frequency.setTargetAtTime(195 + rpmNorm * 860, t, 0.045);
+    if (this.engineLoop) {
+      const rpm = ENGINE_LOOP_IDLE_RPM + rpmNorm * 5400;
+      this.engineLoop.playbackRate.setTargetAtTime(rpm / ENGINE_LOOP_IDLE_RPM, t, 0.05);
+    }
+    this.engineFilter.frequency.setTargetAtTime(420 + rpmNorm * 1900, t, 0.045);
     this.engineGain.gain.setTargetAtTime(0.11 + rpmNorm * 0.16, t, 0.045);
 
     // Subtle supercharger blower whine kicking in at mid-to-high RPM
@@ -327,97 +379,112 @@ export class DuneAudioEngine {
   }
 
   /**
-   * 200% upgraded layered heavy autocannon / .50 cal gunshot:
-   * - Supersonic high-frequency whip/crack transient
-   * - Deep dual-oscillator breech/chamber punch
-   * - Mechanical bolt/casing metallic clack (~38ms delay)
-   * - Low-mid muzzle shockwave bloom
+   * Plays a buffer from a spot in the world: farther sounds arrive later
+   * (speed of sound), lose their highs to the air, get quieter and pick up
+   * more of the desert echo.
    */
-  public playGunshot(volScale = 1, tier = 1): void {
-    if (!this.enabled || !this.ctx || !this.masterGain) return;
-    const t = this.ctx.currentTime;
-    const vol = Math.max(0.035, Math.min(0.42, 0.28 * volScale));
-    const dest = this.sfxGain ?? this.masterGain;
+  private voice(
+    buf: AudioBuffer,
+    sp: SoundSpot,
+    level: number,
+    opts: { rate?: number; refDist?: number; wet?: number; priority?: boolean } = {},
+  ): void {
+    if (!this.ctx || !this.sfxGain) return;
+    if (this.voices >= MAX_VOICES && !opts.priority) return;
+    const ctx = this.ctx;
+    const d = sp.own ? 0 : Math.max(0, sp.dist);
+    const ref = opts.refDist ?? 14;
+    const atten = sp.own ? 1 : ref / (ref + d);
+    const gainV = level * atten;
+    if (gainV < 0.004) return;
+    const when = ctx.currentTime + (sp.own ? 0 : Math.min(1.2, d / SPEED_OF_SOUND));
 
-    // 1. Deep dual-oscillator barrel breech punch
-    const thump = this.ctx.createOscillator();
-    const gThump = this.ctx.createGain();
-    const pitchDrop = tier >= 3 ? 118 : tier === 2 ? 142 : 168;
-    thump.type = 'sawtooth';
-    thump.frequency.setValueAtTime(pitchDrop + Math.random() * 24, t);
-    thump.frequency.exponentialRampToValueAtTime(28, t + 0.088);
-    const lpThump = this.ctx.createBiquadFilter();
-    lpThump.type = 'lowpass';
-    lpThump.frequency.setValueAtTime(tier >= 3 ? 520 : 420, t);
-    lpThump.frequency.exponentialRampToValueAtTime(95, t + 0.085);
-    gThump.gain.setValueAtTime(vol * 1.05, t);
-    gThump.gain.exponentialRampToValueAtTime(0.001, t + 0.095);
-    thump.connect(lpThump);
-    lpThump.connect(gThump);
-    gThump.connect(dest);
-    thump.start(t);
-    thump.stop(t + 0.1);
-
-    // Sub-punch sine body for chest-level weight
-    const sub = this.ctx.createOscillator();
-    const gSub = this.ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(92 + Math.random() * 14, t);
-    sub.frequency.exponentialRampToValueAtTime(26, t + 0.072);
-    gSub.gain.setValueAtTime(vol * 0.72, t);
-    gSub.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
-    sub.connect(gSub);
-    gSub.connect(dest);
-    sub.start(t);
-    sub.stop(t + 0.085);
-
-    if (this.noiseBuf) {
-      // 2. Sharp supersonic snap transient (>2.6kHz)
-      const snapSrc = this.ctx.createBufferSource();
-      snapSrc.buffer = this.noiseBuf;
-      const hp = this.ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(2600 + Math.random() * 700, t);
-      const gSnap = this.ctx.createGain();
-      gSnap.gain.setValueAtTime(vol * 0.92, t);
-      gSnap.gain.exponentialRampToValueAtTime(0.001, t + 0.036);
-      snapSrc.connect(hp);
-      hp.connect(gSnap);
-      gSnap.connect(dest);
-      snapSrc.start(t, Math.random() * 1.4, 0.045);
-
-      // 3. Muzzle shockwave roar tail
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuf;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1450 + Math.random() * 550, t);
-      bp.frequency.exponentialRampToValueAtTime(260, t + 0.13);
-      bp.Q.value = 0.65;
-      const gCrack = this.ctx.createGain();
-      gCrack.gain.setValueAtTime(vol * 0.88, t);
-      gCrack.gain.exponentialRampToValueAtTime(0.001, t + 0.145);
-      src.connect(bp);
-      bp.connect(gCrack);
-      gCrack.connect(dest);
-      src.start(t, Math.random() * 1.2, 0.16);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = (opts.rate ?? 1) * (0.97 + Math.random() * 0.06);
+    const g = ctx.createGain();
+    g.gain.value = gainV;
+    let node: AudioNode = src;
+    if (!sp.own && d > 25) {
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = Math.max(650, 17000 * Math.exp(-d / 170));
+      lp.Q.value = 0.5;
+      node.connect(lp);
+      node = lp;
     }
-
-    // 4. Mechanical bolt / brass casing clack (subtle, close-range)
-    if (volScale > 0.45) {
-      const bt = t + 0.036 + Math.random() * 0.008;
-      const bolt = this.ctx.createOscillator();
-      const gBolt = this.ctx.createGain();
-      bolt.type = 'triangle';
-      bolt.frequency.setValueAtTime(2200 + Math.random() * 450, bt);
-      bolt.frequency.exponentialRampToValueAtTime(680, bt + 0.022);
-      gBolt.gain.setValueAtTime(vol * 0.24, bt);
-      gBolt.gain.exponentialRampToValueAtTime(0.001, bt + 0.026);
-      bolt.connect(gBolt);
-      gBolt.connect(dest);
-      bolt.start(bt);
-      bolt.stop(bt + 0.03);
+    node.connect(g);
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = sp.own ? 0 : Math.max(-1, Math.min(1, sp.pan)) * Math.min(1, 0.35 + d / 60);
+    g.connect(pan);
+    pan.connect(this.sfxGain);
+    if (this.reverbIn) {
+      const wet = ctx.createGain();
+      wet.gain.value = gainV * (opts.wet ?? 1) * (sp.own ? 0.12 : Math.min(0.9, 0.15 + d / 260));
+      g.connect(wet);
+      wet.connect(this.reverbIn);
+      src.onended = () => {
+        wet.disconnect();
+        this.voices--;
+      };
+    } else {
+      src.onended = () => {
+        this.voices--;
+      };
     }
+    this.voices++;
+    src.start(when);
+  }
+
+  private pick<T>(list: T[]): T {
+    return list[Math.floor(Math.random() * list.length)];
+  }
+
+  /** Main gun report. Tier 1-3 is the gun's calibre class. */
+  public playGunshot(tier: number, sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    const tt = (Math.max(1, Math.min(3, Math.round(tier))) as GunTier);
+    this.voice(this.pick(this.bank.gun[tt]), sp, sp.own ? 0.5 : 0.62, { refDist: 10, priority: sp.own });
+    // Brass dropping on the deck after your own shots
+    if (sp.own && Math.random() < 0.35) {
+      this.voice(this.pick(this.bank.casing), { dist: 0, pan: 0, own: true }, 0.05, { rate: 0.9 + Math.random() * 0.25 });
+    }
+  }
+
+  /** Power-station guns, by weapon family. */
+  public playStationShot(cls: string, sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    if (cls === 'missile') {
+      this.voice(this.pick(this.bank.rocket), sp, 0.5, { refDist: 16 });
+    } else if (cls === 'rail') {
+      this.voice(this.pick(this.bank.rail), sp, 0.65, { refDist: 18 });
+    } else if (cls === 'flak') {
+      this.voice(this.pick(this.bank.cannon), sp, 0.6, { refDist: 16, rate: 0.82 });
+    } else if (cls === 'ion') {
+      this.voice(this.pick(this.bank.rail), sp, 0.45, { refDist: 14, rate: 1.35 });
+    } else if (cls === 'repair') {
+      this.voice(this.pick(this.bank.gun[1]), sp, 0.3, { refDist: 10, rate: 1.25 });
+    } else {
+      this.voice(this.pick(this.bank.cannon), sp, 0.62, { refDist: 16 });
+    }
+  }
+
+  /** A round passing close by the player. */
+  public playFlyby(closeness: number, pan: number): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    const now = this.ctx.currentTime;
+    if (now - this.lastFlyby < 0.05) return;
+    this.lastFlyby = now;
+    this.voice(this.pick(this.bank.flyby), { dist: 2, pan }, 0.22 + closeness * 0.3, { refDist: 4, priority: true });
+  }
+
+  /** A round glancing off rock or metal near the player. */
+  public playRicochet(sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    const now = this.ctx.currentTime;
+    if (now - this.lastRicochet < 0.12) return;
+    this.lastRicochet = now;
+    this.voice(this.pick(this.bank.ricochet), sp, 0.32, { refDist: 10, rate: 0.85 + Math.random() * 0.35 });
   }
 
   public playHitConfirm(isCrit = false): void {
@@ -504,149 +571,34 @@ export class DuneAudioEngine {
     }
   }
 
-  public playRocketLaunch(volScale = 1): void {
-    if (!this.enabled || !this.ctx || !this.masterGain || !this.noiseBuf) return;
-    const t = this.ctx.currentTime;
-    const vol = Math.max(0.07, Math.min(0.46, 0.36 * volScale));
-    const dest = this.sfxGain ?? this.masterGain;
-
-    // Heavy compressed turbine ignition punch
-    const kick = this.ctx.createOscillator();
-    const gKick = this.ctx.createGain();
-    kick.type = 'sawtooth';
-    kick.frequency.setValueAtTime(142, t);
-    kick.frequency.exponentialRampToValueAtTime(28, t + 0.22);
-    const lpK = this.ctx.createBiquadFilter();
-    lpK.type = 'lowpass';
-    lpK.frequency.setValueAtTime(480, t);
-    lpK.frequency.exponentialRampToValueAtTime(90, t + 0.22);
-    gKick.gain.setValueAtTime(vol * 0.9, t);
-    gKick.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
-    kick.connect(lpK);
-    lpK.connect(gKick);
-    gKick.connect(dest);
-    kick.start(t);
-    kick.stop(t + 0.26);
-
-    // Solid-fuel rocket whoosh roar
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(280, t);
-    filter.frequency.exponentialRampToValueAtTime(1580, t + 0.14);
-    filter.frequency.exponentialRampToValueAtTime(340, t + 0.56);
-    filter.Q.value = 0.78;
-    const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(vol * 1.05, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.58);
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(dest);
-    src.start(t, Math.random() * 1.0, 0.6);
-
-    // Sizzling high-frequency plasma crackle layer
-    const crk = this.ctx.createBufferSource();
-    crk.buffer = this.noiseBuf;
-    const hpC = this.ctx.createBiquadFilter();
-    hpC.type = 'highpass';
-    hpC.frequency.setValueAtTime(2900, t);
-    hpC.frequency.exponentialRampToValueAtTime(1400, t + 0.34);
-    const gC = this.ctx.createGain();
-    gC.gain.setValueAtTime(vol * 0.42, t);
-    gC.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
-    crk.connect(hpC);
-    hpC.connect(gC);
-    gC.connect(dest);
-    crk.start(t, Math.random() * 0.8, 0.38);
+  public playRocketLaunch(sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    this.voice(this.pick(this.bank.rocket), sp, sp.own ? 0.55 : 0.6, { refDist: 14, priority: sp.own });
   }
 
   /**
-   * Theater-grade realistic detonation: chest sub-punch + shockwave snap + crunch + rolling debris tail.
+   * Blast wave, rolling rumble and falling debris, delayed and filtered by
+   * distance so far-off fights rumble like they should.
    */
-  public playExplosion(strength = 1, kind: 'napalm' | 'emp' | 'acid' | 'nova' = 'napalm'): void {
-    if (!this.enabled || !this.ctx || !this.masterGain) return;
-    const t = this.ctx.currentTime;
-    const vol = Math.max(0.12, Math.min(0.68, 0.62 * strength));
-    const dest = this.sfxGain ?? this.masterGain;
-
-    // Sub-bass concussion punch
-    const osc = this.ctx.createOscillator();
-    const gSub = this.ctx.createGain();
-    osc.type = kind === 'emp' ? 'sawtooth' : 'sine';
-    osc.frequency.setValueAtTime(kind === 'emp' ? 210 : kind === 'nova' ? 128 : 104, t);
-    osc.frequency.exponentialRampToValueAtTime(17, t + 0.96);
-    gSub.gain.setValueAtTime(vol * 1.15, t);
-    gSub.gain.exponentialRampToValueAtTime(0.001, t + 1.04);
-    osc.connect(gSub);
-    gSub.connect(dest);
-    osc.start(t);
-    osc.stop(t + 1.08);
-
-    // Long rolling explosion roar tail (1.3s) + mid-range crunch + debris crackle
-    if (this.noiseBuf) {
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuf;
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = kind === 'acid' ? 'bandpass' : 'lowpass';
-      filter.frequency.setValueAtTime(kind === 'emp' ? 3200 : kind === 'nova' ? 1650 : kind === 'acid' ? 1320 : 1080, t);
-      filter.frequency.exponentialRampToValueAtTime(72, t + 1.25);
-      filter.Q.value = kind === 'emp' ? 1.8 : 0.72;
-      const gNoise = this.ctx.createGain();
-      gNoise.gain.setValueAtTime(vol * 1.0, t);
-      gNoise.gain.exponentialRampToValueAtTime(0.001, t + 1.32);
-      src.connect(filter);
-      filter.connect(gNoise);
-      gNoise.connect(dest);
-      src.start(t, Math.random() * 0.5, 1.35);
-
-      // Sharp initial detonation transient snap
-      const snapSrc = this.ctx.createBufferSource();
-      snapSrc.buffer = this.noiseBuf;
-      const hp = this.ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.value = 1400;
-      const gSnap = this.ctx.createGain();
-      gSnap.gain.setValueAtTime(vol * 0.58, t);
-      gSnap.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-      snapSrc.connect(hp);
-      hp.connect(gSnap);
-      gSnap.connect(dest);
-      snapSrc.start(t, Math.random() * 1.2, 0.18);
-
-      // Mid-range blast crunch layer
-      const crunch = this.ctx.createBufferSource();
-      crunch.buffer = this.noiseBuf;
-      const bpC = this.ctx.createBiquadFilter();
-      bpC.type = 'bandpass';
-      bpC.frequency.setValueAtTime(640, t);
-      bpC.frequency.exponentialRampToValueAtTime(140, t + 0.65);
-      bpC.Q.value = 1.4;
-      const gCrunch = this.ctx.createGain();
-      gCrunch.gain.setValueAtTime(vol * 0.52, t);
-      gCrunch.gain.exponentialRampToValueAtTime(0.001, t + 0.72);
-      crunch.connect(bpC);
-      bpC.connect(gCrunch);
-      gCrunch.connect(dest);
-      crunch.start(t, Math.random() * 0.7, 0.75);
-    }
+  public playExplosion(strength: number, _kind: 'napalm' | 'emp' | 'acid' | 'nova', sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    const big = strength > 0.7;
+    const buf = this.pick(big ? this.bank.bigExplosion : this.bank.explosion);
+    this.voice(buf, sp, 0.55 + Math.min(1, strength) * 0.5, {
+      refDist: 26 + strength * 30,
+      rate: big ? 0.9 : 1.05 - strength * 0.2,
+      priority: true,
+    });
   }
 
+  /** Incoming round striking your own armour. */
   public playArmorHit(strength = 0.5): void {
-    if (!this.enabled || !this.ctx || !this.masterGain) return;
-    const t = this.ctx.currentTime;
-    // Metallic ricochet ping
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(980 + Math.random() * 520, t);
-    osc.frequency.exponentialRampToValueAtTime(240, t + 0.085);
-    gain.gain.setValueAtTime(Math.min(0.2, 0.16 * strength), t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.095);
-    osc.connect(gain);
-    gain.connect(this.sfxGain ?? this.masterGain);
-    osc.start(t);
-    osc.stop(t + 0.1);
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    this.voice(this.pick(this.bank.armor), { dist: 0, pan: (Math.random() - 0.5) * 0.8, own: true }, 0.18 + strength * 0.28, {
+      rate: 0.9 + Math.random() * 0.25,
+      priority: true,
+    });
+    if (Math.random() < 0.3) this.playRicochet({ dist: 3, pan: Math.random() * 2 - 1 });
   }
 
   public playPartBreak(): void {
@@ -714,46 +666,10 @@ export class DuneAudioEngine {
     });
   }
 
-  public playSuperRocket(volScale = 1.0): void {
-    if (!this.enabled || !this.ctx || !this.masterGain) return;
-    const t = this.ctx.currentTime;
-    const v = Math.max(0.08, Math.min(1, volScale));
-    // Deep turbine ignition boom
-    const osc = this.ctx.createOscillator();
-    const g = this.ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(115, t);
-    osc.frequency.exponentialRampToValueAtTime(28, t + 0.55);
-    const lp = this.ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(640, t);
-    lp.frequency.exponentialRampToValueAtTime(140, t + 0.55);
-    g.gain.setValueAtTime(0.42 * v, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
-    osc.connect(lp);
-    lp.connect(g);
-    g.connect(this.sfxGain ?? this.masterGain);
-    osc.start(t);
-    osc.stop(t + 0.62);
-
-    // High-energy whoosh tail
-    if (this.noiseBuf) {
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuf;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(920, t);
-      bp.frequency.exponentialRampToValueAtTime(260, t + 0.65);
-      bp.Q.value = 1.0;
-      const ng = this.ctx.createGain();
-      ng.gain.setValueAtTime(0.32 * v, t);
-      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.68);
-      src.connect(bp);
-      bp.connect(ng);
-      ng.connect(this.sfxGain ?? this.masterGain);
-      src.start(t);
-      src.stop(t + 0.7);
-    }
+  public playSuperRocket(sp: SoundSpot): void {
+    if (!this.enabled || !this.ctx || !this.bank) return;
+    this.voice(this.pick(this.bank.rocket), sp, 0.75, { refDist: 18, rate: 0.72, priority: sp.own });
+    this.voice(this.pick(this.bank.cannon), sp, 0.35, { refDist: 18, rate: 0.6 });
   }
 
   public playCapture(isFriendly: boolean): void {
@@ -939,6 +855,9 @@ export class DuneAudioEngine {
     if (!this.enabled || !this.ctx || !this.masterGain) return;
     const t = this.ctx.currentTime;
     const dest = this.sfxGain ?? this.masterGain;
+    if (this.bank) {
+      this.voice(this.bank.bigExplosion[0], { dist: 0, pan: 0, own: true }, 0.9, { rate: 0.55, priority: true });
+    }
 
     // Colossal sub-bass seismic shockwave
     const sub = this.ctx.createOscillator();

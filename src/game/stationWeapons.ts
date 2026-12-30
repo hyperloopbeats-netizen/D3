@@ -114,3 +114,17 @@ export function getSiegeStandoff(type: StationType, level: number): number {
       return 58;
   }
 }
+
+/** Turret turn rate in radians per second: light guns snap round, heavy guns swing slowly. */
+const SLEW_BY_CLASS: Record<StationWeaponClass, number> = {
+  autocannon: 2.6,
+  missile: 1.7,
+  rail: 0.95,
+  ion: 2.2,
+  flak: 3.2,
+  repair: 2.2,
+};
+
+export function getStationTurretSlew(type: StationType): number {
+  return SLEW_BY_CLASS[CLASS_BY_TYPE[type]];
+}

@@ -40,8 +40,11 @@ export function GunnerOpticHud({
   const superReady = telemetry.superRocketCooldown <= 0.05;
   const hpPct = Math.max(0, Math.min(100, Math.round((telemetry.hp / Math.max(1, telemetry.maxHp)) * 100)));
 
+  const gs = telemetry.gunnerStation ?? null;
+
   return (
     <div className="fixed inset-0 z-30 pointer-events-none select-none overflow-hidden">
+      {gs && <StationStatsPanel gs={gs} />}
       {/* Futuristic vignette & subtle micro-grid optics */}
       <div
         aria-hidden="true"
@@ -446,6 +449,77 @@ export function GunnerOpticHud({
           <span>[F]: Fire</span>
           <span>[V]: Exit</span>
         </div>
+      </div>
+    </div>
+  );
+}
+
+const OWNER_LABEL: Record<string, string> = { alpha: 'AIM', bravo: 'FAME', neutral: 'NEUTRAL' };
+const OWNER_COLOR: Record<string, string> = { alpha: '#ff8c1a', bravo: '#ff3b47', neutral: '#cfd8dc' };
+const THREAT_COLOR: Record<string, string> = { green: '#22ff7a', blue: '#28b8ff', red: '#ff2638' };
+
+/** Full station readout shown beside a power station under the gunner sight. */
+function StationStatsPanel({ gs }: { gs: NonNullable<TelemetrySnapshot['gunnerStation']> }) {
+  const hpPct = gs.maxStructureHp > 0 ? Math.round((gs.structureHp / gs.maxStructureHp) * 100) : 0;
+  const left = Math.min(72, Math.max(2, gs.screenX * 100 + 4));
+  const top = Math.min(58, Math.max(8, gs.screenY * 100 - 18));
+  const row = (label: string, value: string, color?: string) => (
+    <div className="flex justify-between gap-3">
+      <span className="text-[rgba(200,240,255,0.66)]">{label}</span>
+      <span className="font-bold" style={color ? { color } : undefined}>{value}</span>
+    </div>
+  );
+  return (
+    <div
+      className="absolute w-[248px] border px-2.5 py-2 font-mono-num text-[10px] leading-[1.45] text-[#e6fbff] backdrop-blur-[2px]"
+      style={{
+        left: `${left}%`,
+        top: `${top}%`,
+        borderColor: OWNER_COLOR[gs.owner] ?? '#00f0ff',
+        background: 'rgba(4, 18, 26, 0.82)',
+        boxShadow: `0 0 14px ${OWNER_COLOR[gs.owner] ?? '#00f0ff'}55`,
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-display font-bold text-[12px] uppercase tracking-[0.04em] truncate">{gs.name}</span>
+        <span className="px-1.5 text-[9px] font-bold" style={{ background: OWNER_COLOR[gs.owner], color: '#0b0f12' }}>
+          {OWNER_LABEL[gs.owner] ?? gs.owner}
+        </span>
+      </div>
+      <div className="text-[9px] text-[rgba(200,240,255,0.7)] truncate">{gs.bonusSummary}</div>
+      <div className="mt-1 flex items-center gap-1.5">
+        <span className="w-9 text-[rgba(200,240,255,0.66)]">HULL</span>
+        <span className="flex-1 h-[6px] bg-white/10">
+          <span className="block h-full" style={{ width: `${hpPct}%`, background: hpPct > 50 ? '#4dff9b' : hpPct > 25 ? '#ffc233' : '#ff4d5e' }} />
+        </span>
+        <span className="w-[74px] text-right">{gs.structureHp}/{gs.maxStructureHp}</span>
+      </div>
+      <div className="mt-0.5 flex items-center gap-1.5">
+        <span className="w-9 text-[rgba(200,240,255,0.66)]">HEAT</span>
+        <span className="flex-1 h-[6px] bg-white/10">
+          <span className="block h-full" style={{ width: `${gs.heatPct}%`, background: gs.overheated ? '#ff4d5e' : '#ff9224' }} />
+        </span>
+        <span className="w-[74px] text-right">{gs.overheated ? 'VENTING' : `${gs.heatPct}%`}</span>
+      </div>
+      <div className="mt-1 grid grid-cols-2 gap-x-3">
+        {row('Range', `${gs.rangeM} m`)}
+        {row('Threat', gs.threat.toUpperCase(), THREAT_COLOR[gs.threat])}
+        {row('Guns', `${gs.turretCount} · LV ${gs.turretLevel}/10`)}
+        {row('Locks', `${gs.activeLocks}`)}
+      </div>
+      <div className="mt-1 border-t border-white/10 pt-1">
+        {row('Weapon', gs.weaponName)}
+        {row('Reach', `${gs.weaponRangeM} m`)}
+        {row('Damage', `${gs.damagePerShot} × ${gs.shotsPerVolley} per volley`)}
+        {row('Accuracy', `${gs.accuracyPct}% (${gs.hitsLanded}/${gs.shotsFired})`)}
+        {row('Dealt / taken', `${gs.damageDealt} / ${gs.damageTaken}`)}
+        {row('Kills', `${gs.kills}`)}
+        {gs.lastTarget && row('Tracking', gs.lastTarget.toUpperCase())}
+      </div>
+      <div className="mt-1 border-t border-white/10 pt-1">
+        {row('Capture', `${gs.captureProgress > 0 ? 'AIM ' : gs.captureProgress < 0 ? 'FAME ' : ''}${Math.abs(gs.captureProgress)}%${gs.contested ? ' · CONTESTED' : ''}`)}
+        {row('Attackers near', `${gs.siegeAllies}`)}
+        {gs.decodeDisabledSec > 0 && row('Decoded', `guns off ${gs.decodeDisabledSec}s`, '#9ff5c2')}
       </div>
     </div>
   );
